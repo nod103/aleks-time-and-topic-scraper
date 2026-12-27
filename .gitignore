@@ -1,5 +1,41 @@
-# Nothing exported from ALEKS belongs in version control.
+# Nothing derived from ALEKS belongs in version control.
+# This repo holds the script and its docs only.
+
+# Exports in any format the script or a spreadsheet can produce
 *.csv
+*.tsv
+*.xlsx
+*.xls
+*.xlsm
+*.ods
+*.numbers
+
+# Saved report pages, DOM dumps and pasted markup
+*.htm
+*.html
+*.mhtml
+*.xml
+
+# Screenshots and scans of report tables
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.heic
+*.pdf
+
+# Scratch data and storage dumps
+*.json
+*.log
+*.bak
+scratch/
+data/
+exports/
+
+# Editor and OS noise
 node_modules/
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/

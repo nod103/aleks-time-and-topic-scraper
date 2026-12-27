@@ -1,8 +1,9 @@
 # ALEKS Time & Topic Scraper
 
-A userscript that walks the ALEKS **Class → Reports → Time and Topic** report month by
-month and records, for every student, the time spent and the topics learned/attempted
-in each month. Results accumulate across classes and export to CSV.
+A userscript that walks the ALEKS **Class → Reports → Time and Topic** report and
+records, for every student, the time spent and the topics learned/attempted — broken
+down by **month, week or day**. Results accumulate across classes, can be previewed in
+the panel, and export to CSV.
 
 No student data is ever sent anywhere. Everything is read from the page you are already
 looking at and stored locally in your browser (`GM_setValue`, mirrored to
@@ -59,47 +60,128 @@ The code is the identity used for storage: two sections can share the name
 blank, type it in — the override is remembered. **Re-detect** clears the overrides and
 reads the page again.
 
-### 2. Choose months
+### 2. Choose the breakdown
+
+Tick any of **Month**, **Week**, **Day**. Each ticked breakdown is a separate pass over
+the same months, so ticking all three triples the number of queries — but each query
+costs the same single table load whichever view it is in. The report renders one column
+per period inside the range, so a one-month range in Day view returns ~30 columns at
+once.
+
+Weeks are aligned by ALEKS (Sunday-start) rather than by the script, so a week column
+can overlap two months. The row records that week's real start and end dates.
+
+### 3. Choose months
 
 Set a **From** and **To** month, leave **Skip July** ticked, and the grid fills with
 every month in between. Untick any you don't want. The selection does not have to be
 contiguous — August + December only is fine.
 
-### 3. Months per query
+### 4. Months per query
 
 ALEKS limits a date range to 20 weeks, and renders one column per month inside the
 range. The script exploits that: at **3 months per query**, an August–June year is 4
 queries instead of 11, which means far fewer table reloads. Drop to **1** if a run ever
 produces a column-mismatch error.
 
-### 4. Scrape
+### 5. Scrape
 
 Press **Scrape this class**. The script will:
 
-1. Select the **Month** period toggle.
+1. Select the **Day / Week / Month** period toggle for this pass.
 2. Open the **filter** dialog.
-3. Set the From/To dates to the first and last day of the batch.
+3. For each end of the range: open the calendar, page to the target month, click
+   the exact day cell, and press **Save**.
 4. Apply, wait for the table, and read every row.
 5. Repeat for the next batch, with randomised pauses throughout.
 
 The log pane reports each step. **Stop** halts after the current step.
 
-### 5. Other classes
+### 6. Other classes
 
 Switch class in ALEKS yourself and press **Scrape this class** again. The active class
 lives in ALEKS's server-side session rather than in the URL — both class URLs are
 byte-identical — so the script cannot navigate between them. Rows accumulate per class
 code, so switching and re-scraping builds a complete set.
 
-### 6. Export
+### 7. Gradebook: quota and marking periods
 
-| Button | Output |
+**Topics required per month** (default 32) drives a running ledger. A shortfall carries
+forward, and the next month's topics pay off that debt *before* they count toward the
+current month:
+
+| | Nov | Dec |
+| --- | --- | --- |
+| Completed | 24 | 32 |
+| Opening balance | 0 | −8 |
+| Makeup applied | 0 | **8** |
+| Applied to this month | 24 | **24** |
+| Shortfall this month | 8 | **8** |
+| Closing balance | −8 | **−8** |
+
+So December's 32 topics earn only 24 of gradebook credit — the first 8 were makeup — and
+the student is still 8 behind. A 40-topic December would clear the debt and close at 0,
+after which months count clean again. `AppliedToMonth` is capped at the quota, so no
+month can be credited above it.
+
+**Surpluses do not bank.** The closing balance is clamped at 0, so only debt rolls
+forward: 40 topics in October does not excuse 24 in November, which still closes at −8.
+The surplus is still reported in `SurplusThisMonth` — it just is not carried.
+
+The **Carry surplus forward** checkbox turns that off, giving a single running balance in
+which an over-quota month banks credit against later shortfalls. It is unticked by
+default.
+
+Both modes keep the raw per-month `Completed` visible, so November's 24 and December's 32
+are always there to compare alongside the balance.
+
+Monthly totals come from month rows where they exist, otherwise from summing day rows
+for that calendar month. Week rows are never used for the ledger, because ALEKS aligns
+weeks to Sunday and they straddle month boundaries.
+
+> A month that was **scraped and showed no activity** counts as a real zero and costs the
+> full quota. A month that was **never scraped** is absent from the ledger entirely and
+> the balance carries across the gap — otherwise the ledger would invent deficits for
+> months you simply have not collected yet.
+
+**Marking periods**, one per line:
+
+```
+MP1, 2026-08-25, 2026-11-07
+MP2, 2027-01-26
+MP3, 2027-04-02, 40
+```
+
+- `Name, start, end` gives explicit bounds.
+- `Name, end` starts the day after the previous line's end.
+- A trailing number is a custom target; without one the target is the monthly quota
+  pro-rated by the period's length, and the `Source` column says `target derived`.
+- Dates accept `YYYY-MM-DD` or `M/D/YYYY`. Lines starting with `#` are ignored.
+
+The panel validates as you type and lists each period's resolved dates and target.
+
+Attribution prefers **day** rows, which land exactly. Without them, month or week rows
+are used only when they fall *entirely* inside the period — a week spanning the boundary
+is excluded rather than split. `CoverageDays` / `CoveragePercent` report how much of the
+period the attributed rows actually account for, so partial data is visible rather than
+silently understated. **For marking periods that do not align to month boundaries (like
+one ending Jan 26), scrape at day granularity** — otherwise coverage will be poor.
+
+### 8. Export
+
+Each dataset has a **Preview** and a **Download** button. Preview renders the exact
+rows the file would contain as a scrollable table inside the panel (first 400 rows on
+screen; downloads are never capped), so you can check the data before writing anything.
+
+| Dataset | Output |
 | --- | --- |
-| **CSV · all classes** | One row per student per month, every class collected. |
-| **CSV · this class** | The same, limited to the current class code. |
-| **CSV · pivot (learned)** | Students down, months across, topics learned in the cells, with a row total. |
+| **All classes** | One row per student per period, every class collected. |
+| **This class** | The same, limited to the current class code. |
+| **Monthly ledger** | One row per student per month: quota, completed, makeup, applied, shortfall, surplus and running balance. |
+| **Marking periods** | One row per student per marking period: target, completed, coverage and running balance. |
+| **Pivot** | Students down, periods across. Choose the granularity (month/week/day) and the value (topics learned, topics attempted, or minutes), with a row total. |
 
-Each export also copies to the clipboard and prints into a selectable text box, because
+Downloads also copy to the clipboard and print into a selectable text box, because
 Safari on iOS handles `a[download]` inconsistently.
 
 **Clear data** wipes stored rows. Re-scraping a month you already have *replaces* that
@@ -108,13 +190,34 @@ cell rather than duplicating it, so re-running is safe.
 ### Long-run CSV columns
 
 ```
-ClassCode, ClassName, Student, Year, Month, MonthName, Time, Minutes,
-TopicsLearned, TopicsAttempted, TotalTimeInALEKS, ScrapedAt
+ClassCode, ClassName, Student, Granularity, PeriodStart, PeriodEnd, PeriodLabel,
+DayOfWeek, Year, Month, MonthName, Time, Minutes, TopicsLearned, TopicsAttempted,
+TotalTimeInALEKS, ScrapedAt
 ```
 
-`Time` is as ALEKS prints it (`5h 26m`); `Minutes` is the same value as a number, for
-charting. Empty `Time`/`TopicsLearned` means ALEKS showed "No data" for that month —
-which is different from zero.
+- `Granularity` is `month`, `week` or `day`.
+- `PeriodStart` / `PeriodEnd` are ISO dates bounding that cell's period — the same for
+  both on a day row. Sort or filter on these rather than on `Year`/`Month`, which only
+  describe where the period *starts*.
+- `PeriodLabel` is ALEKS's own header text (`12/01 - 12/31`, `12/13`).
+- `DayOfWeek` is populated in day view.
+- `Time` is as ALEKS prints it (`5h 26m`); `Minutes` is the same value as a number, for
+  charting.
+- Empty `Time`/`TopicsLearned` means ALEKS showed "No data" for that period — which is
+  **different from zero**. The report does show a genuine `(0/0)` with a time against it
+  when a student logged in but learned nothing.
+
+### Data freshness
+
+Every scraped row carries `ScrapedAt`. On top of that:
+
+- The ledger and marking-period exports carry `OldestScrape` / `NewestScrape` per row,
+  so you can see which figures are stale even within one export.
+- The preview bar shows the scrape window for the dataset on screen.
+- Every filename is stamped with the export date.
+
+Re-scraping a period replaces that cell, so refreshing stale months is just a matter of
+re-running them.
 
 ---
 
@@ -123,6 +226,8 @@ which is different from zero.
 - **Drag** the header to move the panel; the position is remembered across reloads.
 - **⤢** resets it to the bottom-right corner.
 - **▾ / ▸** collapses it to a single bar.
+- **◐ / ☀ / ☾** cycles the theme: Auto (follows your system), Light, Dark. The same
+  choice is in the **Display** section. It is remembered across reloads.
 - Click anywhere on the header to collapse; a genuine drag does not trigger that.
 
 ---
@@ -135,21 +240,62 @@ look.
 
 | Symptom | Likely cause |
 | --- | --- |
-| *Could not find the Day / Week / Month toggle* | `data-testid` for the period toggle changed. |
-| *Could not set … to … (field reads N)* | The date spinbuttons stopped accepting digit keydowns **and** arrow keys. |
-| *No Apply button matched* | The dialog's confirm button is scored heuristically, since its `data-testid` wasn't in the markup sample. Set `applySelector` in the stored prefs to pin it. |
+| *Could not find the ‹period› period button* | `data-testid` for the Day/Week/Month toggle changed. |
+| *The … calendar did not open* | The calendar icon button's `data-testid` changed. |
+| *The … calendar would not reach ‹month›* | The popup header stopped reading as `December 2026`, or the Prev/Next Month buttons changed. |
+| *Day cell … not found* | The day-cell testid no longer matches `Date.toDateString()`. |
+| *Could not set the … date to …* | Both the calendar path and the typing fallback failed; the message reports what the field actually reads. |
+| *No Apply button matched* | The filter dialog's confirm button is matched by a `-save-button` / `-apply-button` testid suffix, then by text. Set `applySelector` in the stored prefs to pin it. |
 | *Column N shows month M but X was requested* | The table rendered a different range than asked. The script stops deliberately here rather than label data with the wrong month. Try 1 month per query. |
-| *The table did not refresh with the requested months* | The report was still loading past the 30 s timeout; try the Slow pace. |
+| *The table did not refresh with the requested period* | The report was still loading past the 40 s timeout; try the Slow pace. |
+| *Columns span A–B but C–D was requested* | Week/day view returned a range more than 7 days off what was asked. |
+
+### How the columns are read
+
+All three views share one header shape. The first typography `<div>` is a label
+(`Month Total`, `Sun`); the **second** is the date spec:
+
+| View | Spec | Columns for a 1-month range |
+| --- | --- | --- |
+| Month | `12/01 - 12/31` | 1 |
+| Week | `12/13 - 12/19` | ~4–5 |
+| Day | `12/13` | ~28–31 |
+
+Cells are joined to columns by their `headers="column-header-347"` attribute rather
+than by position, so a range returning many columns parses in one pass.
+
+**No year appears anywhere in the header.** Years are assigned by walking the columns in
+order from the requested start date and incrementing whenever the month number goes
+*backwards* — so `12/29, 12/30, 12/31, 01/01` bumps the year exactly once. A period that
+itself straddles New Year (`12/27 - 01/02`) gets the later year on its end date.
 
 ### Why the date fields are awkward
 
-They are not `<input>` elements. They are `contenteditable` `<span role="spinbutton">`
-nodes, so assigning `.value` does nothing that React notices. They do expose
-`aria-valuenow`, which the script uses as a read-back check: it types the digits as
-keydown events, reads the value back, and if it did not land, nudges with ArrowUp /
-ArrowDown until it matches. The year is written first, then the month, then the day —
-changing the month clamps the day (Dec 31 → Feb 28) and a leap-year Feb 29 depends on
-the year.
+The visible date fields are not `<input>` elements — they are `contenteditable`
+`<span role="spinbutton">` nodes, and typing into them can move the display without
+committing a selection. ALEKS only honours a date picked through the **calendar
+popup**, so that is the primary path:
+
+1. Click the calendar icon for that end of the range.
+2. Read the popup header (`December 2026`) and click Previous/Next Month until it
+   matches the target.
+3. Click the day cell, then **Save**.
+
+Each day cell carries an exact testid built from JavaScript's `Date.toDateString()`:
+
+```
+stm-class-tnt-date-picker-range-start-date-Tue Dec 01 2026
+```
+
+so the script computes the selector rather than searching the grid. One wrinkle: that
+same testid also appears in the *neighbouring* month's grid as a greyed
+`prev-next-month-date-cell`, so the code checks the header month first and prefers the
+in-month cell.
+
+After Save, the three spinbuttons' `aria-valuenow` attributes are read back to confirm
+the date actually took. If it did not, the script falls back to typing digits into
+those spinbuttons (year, then month, then day — changing the month clamps the day,
+Dec 31 → Feb 28, and a leap-year Feb 29 depends on the year).
 
 ---
 
@@ -160,3 +306,11 @@ the year.
 - The script makes no network requests of its own; the only one is the browser's own
   update check against the script URL.
 - **Clear data** before handing the device to anyone else.
+
+### This repo holds the script only
+
+No student work belongs on GitHub, so `.gitignore` blocks every format an export
+could take — `.csv`, `.tsv`, `.xlsx`, `.ods`, `.numbers`, saved `.html` report pages,
+screenshots (`.png`, `.jpg`, `.pdf`), and `.json` storage dumps — along with
+`scratch/`, `data/` and `exports/`. A stray `git add -A` cannot sweep a report into a
+commit. Only the userscript and these docs are tracked.

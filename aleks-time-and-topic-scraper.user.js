@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
-// @namespace    https://github.com/cdsd/aleks-tnt
-// @version      1.1.0
-// @description  Scrape monthly time + topics learned from the ALEKS Class Time & Topic report across many months and classes, then export CSV.
+// @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
+// @version      2.1.0
+// @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
 // @updateURL    https://raw.githubusercontent.com/nod103/aleks-time-and-topic-scraper/main/aleks-time-and-topic-scraper.user.js
@@ -25,12 +25,12 @@
   // Storage shim
   // ---------------------------------------------------------------------------
   // Tampermonkey always has GM_setValue. The iOS "Userscripts" app has it only in
-  // recent builds, so we mirror into localStorage and read from whichever
-  // answers. Everything is stored as JSON text.
+  // recent builds, so we mirror into localStorage and read whichever answers.
   // ===========================================================================
-  const KEY_STATE = 'aleks_tnt_state_v2';
-  const KEY_DATA = 'aleks_tnt_data_v2';
-  const KEY_PREFS = 'aleks_tnt_prefs_v2';
+  const KEY_STATE = 'aleks_tnt_state_v3';
+  const KEY_DATA = 'aleks_tnt_data_v3';
+  const KEY_DATA_V2 = 'aleks_tnt_data_v2'; // migrated on first read
+  const KEY_PREFS = 'aleks_tnt_prefs_v3';
 
   const store = {
     get(key, dflt) {
@@ -56,6 +56,7 @@
   // ===========================================================================
   const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
     'July', 'August', 'September', 'October', 'November', 'December'];
+  const GRANS = ['month', 'week', 'day'];
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rnd = (lo, hi) => lo + Math.floor(Math.random() * (hi - lo + 1));
@@ -64,15 +65,18 @@
   const monthKey = (y, m) => `${y}-${pad2(m)}`;
   const absMonth = (y, m) => y * 12 + (m - 1);
   const fromAbs = (a) => ({ y: Math.floor(a / 12), m: (a % 12) + 1 });
+  const iso = (d) => `${d.y}-${pad2(d.m)}-${pad2(d.d)}`;
+  const utc = (d) => Date.UTC(d.y, d.m - 1, d.d);
+  const dayGap = (a, b) => Math.abs(utc(a) - utc(b)) / 86400000;
 
   function speedScale() {
     return ({ slow: 2.0, normal: 1.0, fast: 0.5 })[prefs().speed] || 1.0;
   }
 
   /**
-   * Jittered pause. Every wait in the run goes through here so the whole pace
-   * can be shifted from one preference, and so no two runs have an identical
-   * timing fingerprint. Occasionally adds a longer "read the screen" pause.
+   * Jittered pause. Every wait in a run goes through here, so the pace can be
+   * shifted from one preference and no two runs share a timing fingerprint.
+   * Occasionally adds a longer "read the screen" pause.
    */
   async function jitter(lo, hi) {
     const s = speedScale();
@@ -121,10 +125,17 @@
       startYear: new Date().getFullYear() - 1,
       endMonth: 6,
       endYear: new Date().getFullYear(),
-      selected: null,       // array of "YYYY-MM", or null meaning "all in range"
-      applySelector: '',    // manual override for the dialog's confirm button
+      selected: null,           // ["YYYY-MM"], or null meaning "all in range"
+      granularities: ['month'], // any of month / week / day
+      pivotGran: 'month',
+      pivotMetric: 'learned',
+      monthlyQuota: 32,         // topics expected per month for the gradebook
+      carrySurplus: false,      // surpluses do NOT bank: only debt rolls forward
+      markingPeriods: '',       // one per line: Name, start, end[, target]
+      applySelector: '',        // manual override for the dialog's confirm button
+      theme: 'auto',            // auto / light / dark
       collapsed: false,
-      pos: null,            // {left, top} in px, persisted across reloads
+      pos: null,                // {left, top}, persisted across reloads
     }, store.get(KEY_PREFS, {}));
   }
   function setPrefs(patch) {
@@ -134,19 +145,37 @@
   }
 
   // ===========================================================================
-  // ALEKS selectors, in one place so a UI change upstream is a one-line fix.
+  // ALEKS selectors, in one place so an upstream UI change is a one-line fix.
   // ===========================================================================
   const SEL = {
     periodGroup: '[data-testid="stm-class-tat-report-v2-time-period-toggle"]',
-    periodMonth: '[data-testid="stm-class-tat-report-v2-time-period-toggle-button-time-period-month"]',
+    period: (g) =>
+      `[data-testid="stm-class-tat-report-v2-time-period-toggle-button-time-period-${g}"]`,
     filterButton: '[data-testid="stm-class-tat-report-v2-button-show-dialog"]',
     dialog: '[role="dialog"]',
-    startPart: (i) => `[data-testid="stm-class-tnt-date-picker-range-start-date-spinbutton-date-${i}"]`,
-    endPart: (i) => `[data-testid="stm-class-tnt-date-picker-range-end-date-spinbutton-date-${i}"]`,
+    part: (which, i) =>
+      `[data-testid="stm-class-tnt-date-picker-range-${which}-date-spinbutton-date-${i}"]`,
+    calIcon: (which) =>
+      `[data-testid="stm-class-tnt-date-picker-range-${which}-date-calendar-icon-button"]`,
+    calGrid: (which) => `#stm-class-tnt-date-picker-range-${which}-date-calendar`,
+    calLabel: (which) => `#stm-class-tnt-date-picker-range-${which}-date-month-year-label`,
+    calPrev: (which) => `[data-testid="stm-class-tnt-date-picker-range-${which}-date-prev-month"]`,
+    calNext: (which) => `[data-testid="stm-class-tnt-date-picker-range-${which}-date-next-month"]`,
+    calSave: (which) => `[data-testid="stm-class-tnt-date-picker-range-${which}-date-save-button"]`,
+    calCancel: (which) =>
+      `[data-testid="stm-class-tnt-date-picker-range-${which}-date-cancel-button"]`,
+    /**
+     * A specific day cell. The testid suffix is exactly
+     * `new Date(y, m-1, d).toDateString()`, e.g. "Tue Dec 01 2026".
+     */
+    calDay: (which, y, m, d) =>
+      `[data-testid="stm-class-tnt-date-picker-range-${which}-date-` +
+      `${new Date(y, m - 1, d).toDateString()}"]`,
     table: '[data-testid="class-tnt-report-table"]',
     bodyRow: '[data-testid="class-tnt-report-table-table-body-row"]',
     nameLink: '[data-testid="stm-tat-report-table-name-cell-link-button"]',
     breadcrumb: '[data-testid="stm-breadcrumb-element-class-link-button"]',
+    results: '#class-tnt_container .results-container',
   };
 
   /** The report lives behind a hash route; only mount the panel there. */
@@ -157,40 +186,32 @@
   // Class identity
   // ---------------------------------------------------------------------------
   // Display names repeat across sections ("Algebra 1B" twice), so the class code
-  // is the identity and the name is only a label. The code's own markup carries
-  // no distinguishing class -- `aleks-typography three body primary resize` is
-  // shared with the class name and the breadcrumb -- so we match on the text
-  // pattern instead, which is the only reliable signal available.
+  // is the identity and the name is only a label. The code's markup carries no
+  // distinguishing class -- `aleks-typography three body primary resize` is
+  // shared with the class name and the breadcrumb -- so we match on its text.
   // ===========================================================================
   const CODE_RE = /Class\s*Code\s*:?\s*([A-Z0-9]{4,8}-[A-Z0-9]{4,8})/i;
 
   function detectClassCode() {
     const over = getState().codeOverride;
     if (over) return over;
-    // Scan the shallow text of candidate nodes rather than document.body.innerText
-    // so we do not pick up a code mentioned inside the report table.
     const nodes = $$('div.aleks-typography, span, p, h1, h2, h3')
       .filter((n) => !n.closest('#aleks-tnt-panel') && !n.closest('table'));
     for (const n of nodes) {
       const m = (n.textContent || '').match(CODE_RE);
       if (m) return m[1].toUpperCase();
     }
-    const body = (document.body && document.body.textContent) || '';
-    const m2 = body.match(CODE_RE);
+    const m2 = ((document.body && document.body.textContent) || '').match(CODE_RE);
     return m2 ? m2[1].toUpperCase() : '';
   }
 
   function detectClassName() {
     const over = getState().nameOverride;
     if (over) return over;
-    // 1. The breadcrumb button: it carries aria-current="page".
     const bc = $(SEL.breadcrumb);
     if (bc && (bc.textContent || '').trim()) return bc.textContent.trim();
-    // 2. Any breadcrumb-styled text.
     const bt = $('.breadcrumb-button-text');
     if (bt && bt.textContent.trim()) return bt.textContent.trim();
-    // 3. A bare typography div of the same size, excluding the class-code div,
-    //    the report table, the legend and our own panel.
     const cands = $$('div.aleks-typography.three.body.primary.resize').filter((d) => {
       const t = (d.textContent || '').trim();
       return t && !CODE_RE.test(t) && !d.closest('table') &&
@@ -199,18 +220,15 @@
     return cands.length ? cands[0].textContent.trim() : '';
   }
 
-  /** Stable identity for storage: prefer the code, fall back to the name. */
-  function classId() {
-    return detectClassCode() || detectClassName() || '(unknown class)';
-  }
+  const classId = () => detectClassCode() || detectClassName() || '(unknown class)';
 
   // ===========================================================================
   // Interaction helpers
   // ===========================================================================
   /**
-   * Click the way a mouse would. A bare .click() works on most of these
-   * buttons, but pointer/mouse events first keeps React's synthetic handlers
-   * and any :active styling behaving normally, and it costs nothing.
+   * Click the way a mouse would. A bare .click() works on most of these buttons,
+   * but leading with pointer/mouse events keeps React's synthetic handlers and
+   * any :active styling behaving normally, and it costs nothing.
    */
   function humanClick(el) {
     try { el.scrollIntoView({ block: 'center' }); } catch (e) { /* ignore */ }
@@ -229,27 +247,27 @@
     el.dispatchEvent(new MouseEvent('click', opts));
   }
 
-  function pressKey(el, key, code) {
-    const init = { key, code: code || key, bubbles: true, cancelable: true };
+  function pressKey(el, key) {
+    const init = { key, code: key, bubbles: true, cancelable: true };
     el.dispatchEvent(new KeyboardEvent('keydown', init));
     el.dispatchEvent(new KeyboardEvent('keyup', init));
   }
 
   // ===========================================================================
-  // Step 1 — select the Month period
+  // Step 1 — the Day / Week / Month period toggle
   // ===========================================================================
-  async function ensureMonthPeriod() {
-    const btn = await waitFor(() => $(SEL.periodMonth), 20000);
-    if (!btn) throw new Error('Could not find the Day / Week / Month toggle.');
+  async function ensurePeriod(gran) {
+    const btn = await waitFor(() => $(SEL.period(gran)), 20000);
+    if (!btn) throw new Error(`Could not find the "${gran}" period button.`);
     if (btn.getAttribute('aria-checked') === 'true') return;
-    log('Selecting the Month period…');
+    log(`Selecting the ${gran} period…`);
     await jitter(250, 700);
     humanClick(btn);
     const ok = await waitFor(() => {
-      const b = $(SEL.periodMonth);
+      const b = $(SEL.period(gran));
       return b && b.getAttribute('aria-checked') === 'true';
     }, 10000);
-    if (!ok) throw new Error('The Month period did not become selected.');
+    if (!ok) throw new Error(`The ${gran} period did not become selected.`);
     await jitter(600, 1400);
   }
 
@@ -257,35 +275,105 @@
   // Step 2 — the date range dialog
   // ===========================================================================
   async function openFilterDialog() {
-    if ($(SEL.startPart(0))) return true;
+    if ($(SEL.part('start', 0))) return true;
     const btn = await waitFor(() => $(SEL.filterButton), 20000);
     if (!btn) throw new Error('Could not find the filter button.');
     log('Opening the filter dialog…');
     await jitter(200, 600);
     humanClick(btn);
-    const ok = await waitFor(() => $(SEL.startPart(0)), 12000);
-    if (!ok) throw new Error('The filter dialog did not open.');
+    if (!await waitFor(() => $(SEL.part('start', 0)), 12000)) {
+      throw new Error('The filter dialog did not open.');
+    }
     await jitter(300, 900);
     return true;
   }
 
+  /** Read what a date field currently shows, from its three spinbuttons. */
+  function readDateField(which) {
+    const g = (i) => {
+      const el = $(SEL.part(which, i));
+      return el ? Number(el.getAttribute('aria-valuenow')) : NaN;
+    };
+    return { m: g(0), d: g(1), y: g(2) };
+  }
+
+  const dateMatches = (got, want) => got.y === want.y && got.m === want.m && got.d === want.d;
+
+  /** Parse the calendar popup header, e.g. "December 2026". */
+  function parseCalHeader(which) {
+    const el = $(SEL.calLabel(which));
+    if (!el) return null;
+    const m = (el.textContent || '').trim().match(/^([A-Za-z]+)\s+(\d{4})$/);
+    if (!m) return null;
+    const idx = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m[1].toLowerCase());
+    return idx < 0 ? null : { m: idx + 1, y: Number(m[2]) };
+  }
+
   /**
-   * Set one date spinbutton (month / day / year).
+   * Set one end of the range through the calendar popup.
    *
-   * These are contenteditable spans with role="spinbutton", not inputs -- you
-   * cannot assign .value and have React notice. They do expose aria-valuenow,
-   * which gives us a verifiable target: type the digits, read the value back,
-   * and if it did not land, nudge with Arrow keys until it matches. The
-   * read-back is the point; we never assume the field took our input.
+   * This is the path ALEKS honours: typing into the spinbuttons can move the
+   * display without committing a selection, whereas picking a day and pressing
+   * Save does. Each day cell carries an exact testid built from
+   * Date.toDateString(), so the target is addressed directly.
    */
+  async function setDateViaCalendar(which, target) {
+    if (dateMatches(readDateField(which), target)) return true;
+
+    const icon = $(SEL.calIcon(which));
+    if (!icon) throw new Error(`No calendar button for the ${which} date.`);
+    await jitter(150, 450);
+    humanClick(icon);
+
+    if (!await waitFor(() => $(SEL.calGrid(which)), 10000)) {
+      throw new Error(`The ${which} date calendar did not open.`);
+    }
+    await jitter(200, 550);
+
+    // Walk to the target month: one click per month, bounded at 90 so a stuck
+    // header cannot loop forever.
+    const wantAbs = absMonth(target.y, target.m);
+    for (let i = 0; i < 90; i++) {
+      const cur = parseCalHeader(which);
+      if (!cur) throw new Error(`Could not read the ${which} calendar header.`);
+      const delta = wantAbs - absMonth(cur.y, cur.m);
+      if (delta === 0) break;
+      const nav = $(delta > 0 ? SEL.calNext(which) : SEL.calPrev(which));
+      if (!nav) throw new Error(`No month navigation in the ${which} calendar.`);
+      humanClick(nav);
+      await jitter(110, 300);
+    }
+    const header = parseCalHeader(which);
+    if (!header || absMonth(header.y, header.m) !== wantAbs) {
+      throw new Error(`The ${which} calendar would not reach ` +
+        `${MONTH_NAMES[target.m - 1]} ${target.y}.`);
+    }
+
+    // The same testid also appears in the neighbouring month's grid as a greyed
+    // "prev-next-month-date-cell", so prefer the in-month cell.
+    const cells = $$(SEL.calDay(which, target.y, target.m, target.d));
+    const cell = cells.find((c) => !c.classList.contains('prev-next-month-date-cell')) || cells[0];
+    if (!cell) throw new Error(`Day cell ${iso(target)} not found in the ${which} calendar.`);
+    await jitter(150, 420);
+    humanClick(cell);
+    await jitter(200, 550);
+
+    const save = $(SEL.calSave(which));
+    if (!save) throw new Error(`No Save button in the ${which} calendar.`);
+    humanClick(save);
+    await waitFor(() => !$(SEL.calGrid(which)), 8000);
+    await jitter(250, 700);
+
+    return dateMatches(readDateField(which), target);
+  }
+
+  /** One spinbutton, as a fallback. Verified by reading aria-valuenow back. */
   async function setDatePart(el, target, width) {
     if (!el) return false;
     const current = () => Number(el.getAttribute('aria-valuenow'));
     if (current() === target) return true;
-
     try { el.focus(); } catch (e) { /* ignore */ }
     await jitter(60, 180);
-
     for (const ch of String(target).padStart(width, '0')) {
       const n = Number(ch);
       const init = { key: ch, code: 'Digit' + ch, keyCode: 48 + n, which: 48 + n,
@@ -296,10 +384,7 @@
     }
     await jitter(80, 220);
     if (current() === target) return true;
-
-    // Fallback: arrow keys, bounded so a stuck field cannot spin forever.
-    const span = width === 4 ? 24 : 40;
-    for (let i = 0; i < span; i++) {
+    for (let i = 0, span = width === 4 ? 24 : 40; i < span; i++) {
       const now = current();
       if (now === target) return true;
       if (!Number.isFinite(now)) break;
@@ -310,34 +395,45 @@
   }
 
   /**
-   * Fill both ends of the range.
-   * Order matters: year, then month, then day. Changing the month can clamp the
-   * day (Dec 31 -> Feb 28) and a leap-year Feb 29 depends on the year, so the
-   * day is always written last.
+   * Typing fallback. Year, then month, then day: changing the month clamps the
+   * day (Dec 31 -> Feb 28), and a leap-year Feb 29 depends on the year.
    */
+  async function setDateByTyping(which, target) {
+    for (const [i, val, width] of [[2, target.y, 4], [0, target.m, 2], [1, target.d, 2]]) {
+      const el = $(SEL.part(which, i));
+      if (!el) return false;
+      if (!await setDatePart(el, val, width)) return false;
+    }
+    return dateMatches(readDateField(which), target);
+  }
+
+  /** Fill both ends of the range, verifying each. */
   async function setDateRange(start, end) {
-    const parts = [
-      [SEL.startPart(2), start.y, 4], [SEL.startPart(0), start.m, 2], [SEL.startPart(1), start.d, 2],
-      [SEL.endPart(2), end.y, 4], [SEL.endPart(0), end.m, 2], [SEL.endPart(1), end.d, 2],
-    ];
-    for (const [sel, val, width] of parts) {
-      const el = $(sel);
-      if (!el) throw new Error('Date field missing: ' + sel);
-      if (!await setDatePart(el, val, width)) {
-        throw new Error(`Could not set ${sel} to ${val} ` +
-          `(field reads ${el.getAttribute('aria-valuenow')}).`);
+    for (const [which, target] of [['start', start], ['end', end]]) {
+      let ok = false;
+      try {
+        ok = await setDateViaCalendar(which, target);
+      } catch (e) {
+        log(`Calendar path failed for the ${which} date (${e.message}) — typing instead.`, 'warn');
+        const cancel = $(SEL.calCancel(which));
+        if (cancel) { humanClick(cancel); await jitter(200, 500); }
+      }
+      if (!ok) ok = await setDateByTyping(which, target);
+      if (!ok) {
+        const got = readDateField(which);
+        throw new Error(`Could not set the ${which} date to ${iso(target)} — ` +
+          `the field reads ${pad2(got.m)}/${pad2(got.d)}/${got.y}.`);
       }
     }
-    log(`Range set to ${pad2(start.m)}/${pad2(start.d)}/${start.y} – ` +
-        `${pad2(end.m)}/${pad2(end.d)}/${end.y}`);
+    log(`Range set to ${iso(start)} – ${iso(end)}`);
     await jitter(300, 800);
   }
 
   /**
    * Press the dialog's confirm button.
-   * The markup sample stops at .dialog-body, so the footer button's testid is
-   * unknown here; we score buttons by text and testid and exclude close/cancel.
-   * Set `applySelector` in prefs to pin it if the heuristic ever picks wrong.
+   * The date popups revealed the convention ("…-save-button" / "…-cancel-button"),
+   * so we try that first, excluding date-picker testids so the calendar's own
+   * Save is never mistaken for this one. Text scoring is the backstop.
    */
   async function applyDialog() {
     const p = prefs();
@@ -345,6 +441,11 @@
       ($('.dialog-body') && $('.dialog-body').parentElement) || document;
     let btn = p.applySelector ? ($(p.applySelector, root) || $(p.applySelector)) : null;
 
+    if (!btn) {
+      btn = $$('[data-testid$="-save-button"], [data-testid$="-apply-button"], ' +
+        '[data-testid$="-submit-button"]', root)
+        .find((b) => !/date-picker/i.test(b.getAttribute('data-testid') || '')) || null;
+    }
     if (!btn) {
       const scored = $$('button', root).map((b) => {
         const txt = (b.textContent || '').trim().toLowerCase();
@@ -366,38 +467,76 @@
       humanClick(btn);
     } else {
       log('No Apply button matched — pressing Enter on the date field.', 'warn');
-      const el = $(SEL.endPart(2));
+      const el = $(SEL.part('end', 2));
       if (el) { el.focus(); pressKey(el, 'Enter'); }
     }
-
-    // The dialog closing is our signal that it was accepted.
-    await waitFor(() => !$(SEL.startPart(0)), 8000);
+    await waitFor(() => !$(SEL.part('start', 0)), 8000);
     await jitter(700, 1600);
   }
 
   // ===========================================================================
   // Step 3 — read the table
+  // ---------------------------------------------------------------------------
+  // The same header shape serves all three views. The first typography div is a
+  // label ("Month Total", "Sun"); the SECOND is the date spec:
+  //
+  //   month  "12/01 - 12/31"   aria-label "December 1 - December 31"
+  //   week   "12/13 - 12/19"
+  //   day    "12/13"           aria-label "December 13"
+  //
+  // No year appears anywhere, so years are assigned by walking the columns in
+  // order from the requested start and bumping whenever the month goes
+  // backwards (12/27, 12/28, ... 01/02 increments exactly once).
   // ===========================================================================
-  /**
-   * The month columns, in display order.
-   * Each <th> holds its "12/01 - 12/31" label and each <td> points back with
-   * headers="column-header-11", so cells are joined to columns by id rather
-   * than by position. That is what lets one query return several months.
-   */
-  function monthColumns() {
+  const RANGE_RE = /^(\d{1,2})\/(\d{1,2})\s*[-\u2013]\s*(\d{1,2})\/(\d{1,2})$/;
+  const SINGLE_RE = /^(\d{1,2})\/(\d{1,2})$/;
+
+  /** Raw period columns, in display order, before years are assigned. */
+  function rawColumns() {
     const table = $(SEL.table);
     if (!table) return [];
     return $$('thead th[id^="column-header-"]', table).map((th) => {
       const tail = th.id.replace('column-header-', '');
       if (/^(name|totalTimeAleks|totalTimeRange)$/.test(tail)) return null;
-      const labels = $$('.aleks-typography', th).map((d) => (d.textContent || '').trim());
-      const range = labels.find((t) => /^\d{1,2}\/\d{1,2}\s*[-–]\s*\d{1,2}\/\d{1,2}$/.test(t)) || '';
-      return { id: th.id, month: range ? Number(range.split('/')[0]) : null, label: range };
+      const divs = $$('.aleks-typography', th);
+      const texts = divs.map((d) => (d.textContent || '').trim());
+      const spec = texts.find((t) => RANGE_RE.test(t) || SINGLE_RE.test(t));
+      if (!spec) return null;
+      const label = texts.find((t) => t && t !== spec) || '';
+      const dowLabel = divs
+        .map((d) => d.getAttribute('aria-label') || '')
+        .find((a) => /^(Sun|Mon|Tues|Wednes|Thurs|Fri| Satur|Satur)day$/.test(a)) || '';
+      let r = spec.match(RANGE_RE);
+      if (r) {
+        return { id: th.id, spec, label, dowLabel,
+          sm: Number(r[1]), sd: Number(r[2]), em: Number(r[3]), ed: Number(r[4]) };
+      }
+      r = spec.match(SINGLE_RE);
+      return { id: th.id, spec, label, dowLabel,
+        sm: Number(r[1]), sd: Number(r[2]), em: Number(r[1]), ed: Number(r[2]) };
     }).filter(Boolean);
   }
 
+  /**
+   * Attach calendar years to the raw columns, starting from the year of the
+   * requested range start.
+   */
+  function datedColumns(startYear) {
+    const raw = rawColumns();
+    let year = startYear;
+    let prevMonth = null;
+    return raw.map((c) => {
+      if (prevMonth != null && c.sm < prevMonth) year += 1;
+      prevMonth = c.sm;
+      const start = { y: year, m: c.sm, d: c.sd };
+      // A period can straddle New Year: "12/27 - 01/02".
+      const endYear = c.em < c.sm ? year + 1 : year;
+      const end = { y: endYear, m: c.em, d: c.ed };
+      return Object.assign({}, c, { start, end });
+    });
+  }
+
   function parseTopics(td) {
-    // Preferred: the aria-label, e.g. "28 learned 42 attempted".
     const labelled = $$('[aria-label]', td)
       .map((d) => d.getAttribute('aria-label') || '')
       .find((s) => /learned/i.test(s));
@@ -407,7 +546,6 @@
       const only = labelled.match(/(\d+)\s*learned/i);
       if (only) return { learned: Number(only[1]), attempted: null };
     }
-    // Fallback: the visible "(28/42)" text.
     const m2 = (td.textContent || '').match(/\((\d+)\s*\/\s*(\d+)\)/);
     return m2 ? { learned: Number(m2[1]), attempted: Number(m2[2]) }
               : { learned: null, attempted: null };
@@ -428,24 +566,41 @@
     return Math.round(mins * 100) / 100;
   }
 
-  /** Scrape the visible table for `expected` = [{y, m}] in display order. */
-  function scrapeTable(cls, expected) {
+  /**
+   * Confirm the rendered columns are the ones we asked for.
+   *
+   * For month view the mapping is strict: one column per requested month. For
+   * week and day the server decides the boundaries (weeks align to Sunday), so
+   * we only require the span to line up within a week at each end.
+   */
+  function validateColumns(cols, batch, gran, want) {
+    if (!cols.length) throw new Error('No period columns found in the table header.');
+    if (gran === 'month') {
+      for (let i = 0; i < Math.min(cols.length, batch.length); i++) {
+        if (cols[i].start.m !== batch[i].m) {
+          throw new Error(`Column ${i + 1} shows month ${cols[i].start.m} but ` +
+            `${batch[i].m} was requested — stopping rather than mislabel data.`);
+        }
+      }
+      if (cols.length !== batch.length) {
+        log(`Note: ${cols.length} month column(s) for ${batch.length} requested.`, 'warn');
+      }
+      return;
+    }
+    const first = cols[0].start;
+    const last = cols[cols.length - 1].end;
+    if (dayGap(first, want.start) > 7 || dayGap(last, want.end) > 7) {
+      throw new Error(`Columns span ${iso(first)}–${iso(last)} but ` +
+        `${iso(want.start)}–${iso(want.end)} was requested.`);
+    }
+  }
+
+  /** Scrape the visible table. */
+  function scrapeTable(cls, batch, gran, want) {
     const table = $(SEL.table);
     if (!table) throw new Error('Report table not found.');
-    const cols = monthColumns();
-    if (!cols.length) throw new Error('No month columns found in the table header.');
-
-    // The header month numbers must match what we asked for. If they do not, we
-    // stop rather than attach the right numbers to the wrong month.
-    for (let i = 0; i < Math.min(cols.length, expected.length); i++) {
-      if (cols[i].month && cols[i].month !== expected[i].m) {
-        throw new Error(`Column ${i + 1} shows month ${cols[i].month} but ` +
-          `${expected[i].m} was requested — stopping rather than mislabel data.`);
-      }
-    }
-    if (cols.length !== expected.length) {
-      log(`Note: ${cols.length} month column(s) rendered for ${expected.length} requested.`, 'warn');
-    }
+    const cols = datedColumns(want.start.y);
+    validateColumns(cols, batch, gran, want);
 
     const out = [];
     for (const tr of $$(SEL.bodyRow, table)) {
@@ -456,11 +611,9 @@
       const totalAleks = totalTd ? parseTime(totalTd) : null;
       const tds = $$('td', tr);
 
-      cols.forEach((col, i) => {
-        const exp = expected[i];
-        if (!exp) return;
+      for (const col of cols) {
         const td = tds.find((c) => (c.getAttribute('headers') || '') === col.id);
-        if (!td) return;
+        if (!td) continue;
         const text = (td.textContent || '').trim();
         const noData = /No data/i.test(text) || text === '-';
         const time = noData ? null : parseTime(td);
@@ -469,10 +622,14 @@
           classCode: cls.code,
           className: cls.name,
           student,
-          year: exp.y,
-          month: exp.m,
-          monthName: MONTH_NAMES[exp.m - 1],
-          monthLabel: col.label,
+          granularity: gran,
+          periodStart: iso(col.start),
+          periodEnd: iso(col.end),
+          periodLabel: col.spec,
+          dayOfWeek: col.dowLabel,
+          year: col.start.y,
+          month: col.start.m,
+          monthName: MONTH_NAMES[col.start.m - 1],
           time,
           minutes: timeToMinutes(time),
           learned: topics.learned,
@@ -480,19 +637,36 @@
           totalTimeInAleks: totalAleks,
           scrapedAt: new Date().toISOString(),
         });
-      });
+      }
     }
     return out;
   }
 
-  /** Wait until the header's first month column matches what we requested. */
-  async function waitForTable(expected) {
+  /** A fingerprint of the current header, used to detect a refresh. */
+  function tableSignature() {
+    return rawColumns().map((c) => c.spec).join('|');
+  }
+
+  /** Wait for the table to re-render into something matching the request. */
+  async function waitForTable(batch, gran, want, prevSig) {
     const ok = await waitFor(() => {
-      const cols = monthColumns();
-      if (!cols.length || !cols[0].month) return false;
-      return cols[0].month === expected[0].m ? cols : false;
-    }, 30000, 350);
-    if (!ok) throw new Error('The table did not refresh with the requested months.');
+      const cols = datedColumns(want.start.y);
+      if (!cols.length) return false;
+      if (gran === 'month') return cols[0].start.m === batch[0].m ? cols : false;
+      const first = cols[0].start;
+      const last = cols[cols.length - 1].end;
+      return (dayGap(first, want.start) <= 7 && dayGap(last, want.end) <= 7) ? cols : false;
+    }, 40000, 350);
+    if (!ok) {
+      throw new Error('The table did not refresh with the requested period ' +
+        `(header still reads "${tableSignature() || 'empty'}").`);
+    }
+    if (prevSig && tableSignature() === prevSig) {
+      // Same header as before: either a genuine re-request of the same range, or
+      // the apply silently failed. The validation above already passed, so this
+      // is only worth a note.
+      log('Header unchanged after apply — assuming the same range was re-requested.', 'warn');
+    }
     await jitter(400, 1100);
     return ok;
   }
@@ -500,18 +674,35 @@
   // ===========================================================================
   // Accumulated data
   // ===========================================================================
-  const allRows = () => store.get(KEY_DATA, []);
+  const rowKey = (r) => `${r.classCode}|${r.student}|${r.granularity}|${r.periodStart}`;
 
-  /** Re-scraping a month replaces that cell rather than duplicating it. */
+  function allRows() {
+    let rows = store.get(KEY_DATA, null);
+    if (rows) return rows;
+    // Migrate v2 (month-only, no period bounds).
+    const old = store.get(KEY_DATA_V2, null);
+    if (!old || !old.length) return [];
+    rows = old.map((r) => Object.assign({}, r, {
+      granularity: 'month',
+      periodStart: iso({ y: r.year, m: r.month, d: 1 }),
+      periodEnd: iso({ y: r.year, m: r.month, d: daysInMonth(r.year, r.month) }),
+      periodLabel: r.monthLabel || '',
+      dayOfWeek: '',
+    }));
+    store.set(KEY_DATA, rows);
+    log(`Migrated ${rows.length} row(s) from the previous storage format.`);
+    return rows;
+  }
+
+  /** Re-scraping a period replaces that cell rather than duplicating it. */
   function mergeRows(newRows) {
     const rows = allRows();
     const idx = new Map();
-    const k = (r) => `${r.classCode}|${r.student}|${monthKey(r.year, r.month)}`;
-    rows.forEach((r, i) => idx.set(k(r), i));
+    rows.forEach((r, i) => idx.set(rowKey(r), i));
     for (const r of newRows) {
-      const key = k(r);
-      if (idx.has(key)) rows[idx.get(key)] = r;
-      else { idx.set(key, rows.length); rows.push(r); }
+      const k = rowKey(r);
+      if (idx.has(k)) rows[idx.get(k)] = r;
+      else { idx.set(k, rows.length); rows.push(r); }
     }
     store.set(KEY_DATA, rows);
     return rows.length;
@@ -540,11 +731,10 @@
   }
 
   /**
-   * Group the selected months into queries.
-   * Only calendar-consecutive months can share a query, since ALEKS renders one
-   * column per month within a single contiguous range. The cap is 4 because the
-   * four longest consecutive months (123 days, about 17.6 weeks) still fit
-   * inside the 20-week maximum the dialog enforces.
+   * Group selected months into queries.
+   * Only calendar-consecutive months can share one, since the report renders
+   * columns inside a single contiguous range. The cap is 4: the four longest
+   * consecutive months (123 days, ~17.6 weeks) still fit the 20-week maximum.
    */
   function planBatches() {
     const size = Math.max(1, Math.min(4, Number(prefs().batchMonths) || 1));
@@ -570,10 +760,25 @@
     };
   }
 
+  function activeGrans() {
+    const g = prefs().granularities || [];
+    const out = GRANS.filter((x) => g.indexOf(x) >= 0);
+    return out.length ? out : ['month'];
+  }
+
+  /** One job per (granularity, batch), in the order they will run. */
+  function planJobs() {
+    const jobs = [];
+    for (const gran of activeGrans()) {
+      for (const batch of planBatches()) jobs.push({ gran, batch });
+    }
+    return jobs;
+  }
+
   // ===========================================================================
   // Run state machine
   // ---------------------------------------------------------------------------
-  // Nothing lives in a closure: every step writes its position to storage, so a
+  // Nothing lives in a closure: each step writes its position to storage, so a
   // reload re-enters at bootstrap() and resumes instead of starting over.
   // ===========================================================================
   const getState = () => store.get(KEY_STATE, { active: false });
@@ -594,32 +799,36 @@
         const st = getState();
         if (!st.active) { log('Stopped.', 'warn'); break; }
 
-        const batches = st.batches || [];
-        if (st.batchIndex >= batches.length) {
+        const jobs = st.jobs || [];
+        if (st.jobIndex >= jobs.length) {
           setState({ active: false, done: true });
-          log(`Finished ${st.classLabel || ''} — ${batches.length} quer` +
-              `${batches.length === 1 ? 'y' : 'ies'}. Switch class and run again, ` +
+          log(`Finished ${st.classLabel || ''} — ${jobs.length} quer` +
+              `${jobs.length === 1 ? 'y' : 'ies'}. Switch class and run again, ` +
               'or export the CSV.', 'ok');
           break;
         }
 
-        const batch = batches[st.batchIndex];
-        log(`Query ${st.batchIndex + 1}/${batches.length}: ` +
+        const { gran, batch } = jobs[st.jobIndex];
+        const want = batchRange(batch);
+        log(`Query ${st.jobIndex + 1}/${jobs.length} · ${gran} · ` +
             batch.map((b) => `${pad2(b.m)}/${b.y}`).join(', '));
 
-        await ensureMonthPeriod();
+        await ensurePeriod(gran);
+        const prevSig = tableSignature();
         await openFilterDialog();
-        const { start, end } = batchRange(batch);
-        await setDateRange(start, end);
+        await setDateRange(want.start, want.end);
         await applyDialog();
-        await waitForTable(batch);
+        await waitForTable(batch, gran, want, prevSig);
 
         const cls = { code: st.classCode || classId(), name: st.className || detectClassName() };
-        const rows = scrapeTable(cls, batch);
+        const rows = scrapeTable(cls, batch, gran, want);
         const total = mergeRows(rows);
-        log(`Captured ${rows.length} cell(s). Stored rows: ${total}.`, 'ok');
+        const results = $(SEL.results);
+        log(`Captured ${rows.length} cell(s)` +
+            (results ? ` (${(results.textContent || '').trim()})` : '') +
+            `. Stored rows: ${total}.`, 'ok');
 
-        setState({ batchIndex: st.batchIndex + 1 });
+        setState({ jobIndex: st.jobIndex + 1 });
         await jitter(1500, 4000);
       }
     } catch (err) {
@@ -633,8 +842,8 @@
   }
 
   function startRun() {
-    const batches = planBatches();
-    if (!batches.length) { log('No months selected.', 'warn'); return; }
+    const jobs = planJobs();
+    if (!jobs.length) { log('Nothing selected to scrape.', 'warn'); return; }
     const code = detectClassCode();
     const name = detectClassName();
     if (!code) {
@@ -643,14 +852,14 @@
     }
     setState({
       active: true, done: false, error: null,
-      batches, batchIndex: 0,
+      jobs, jobIndex: 0,
       classCode: code || name || '(unknown class)',
       className: name || '',
       classLabel: [name, code].filter(Boolean).join(' · '),
     });
-    const n = batches.reduce((a, b) => a + b.length, 0);
-    log(`Starting ${name || '(class)'} ${code ? '(' + code + ')' : ''}: ` +
-        `${n} month(s) in ${batches.length} quer${batches.length === 1 ? 'y' : 'ies'}.`);
+    log(`Starting ${name || '(class)'}${code ? ' (' + code + ')' : ''}: ` +
+        `${jobs.length} quer${jobs.length === 1 ? 'y' : 'ies'} across ` +
+        `${activeGrans().join(', ')}.`);
     runLoop();
   }
 
@@ -663,7 +872,7 @@
   async function bootstrap() {
     const st = getState();
     if (!st.active) return;
-    if (!st.batches) setState({ batches: planBatches(), batchIndex: 0 });
+    if (!st.jobs) setState({ jobs: planJobs(), jobIndex: 0 });
     log('Resuming the run after a page load…');
     await jitter(2000, 4500); // let the SPA settle before touching anything
     runLoop();
@@ -678,40 +887,56 @@
     return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
 
-  function buildLongCsv(rows) {
-    const head = ['ClassCode', 'ClassName', 'Student', 'Year', 'Month', 'MonthName',
-      'Time', 'Minutes', 'TopicsLearned', 'TopicsAttempted', 'TotalTimeInALEKS', 'ScrapedAt'];
-    const lines = [head.join(',')];
-    const sorted = rows.slice().sort((a, b) =>
-      (a.classCode || '').localeCompare(b.classCode || '') ||
-      a.student.localeCompare(b.student) ||
-      absMonth(a.year, a.month) - absMonth(b.year, b.month));
-    for (const r of sorted) {
-      lines.push([r.classCode, r.className, r.student, r.year, pad2(r.month), r.monthName,
-        r.time, r.minutes, r.learned, r.attempted, r.totalTimeInAleks, r.scrapedAt]
-        .map(csvEscape).join(','));
+  const byPeriod = (a, b) =>
+    (a.classCode || '').localeCompare(b.classCode || '') ||
+    (a.student || '').localeCompare(b.student || '') ||
+    GRANS.indexOf(a.granularity) - GRANS.indexOf(b.granularity) ||
+    (a.periodStart || '').localeCompare(b.periodStart || '');
+
+  /**
+   * Exports are built as a matrix ([header, ...rows]) and only then serialised.
+   * That keeps CSV quoting in one place and lets the preview render real table
+   * cells — important here, because every student name contains a comma
+   * ("Delacroix Mbeki, Amara"), so round-tripping through CSV text would mean
+   * escaping and unescaping the same values in opposite directions.
+   */
+  const matrixToCsv = (m) => m.map((row) => row.map(csvEscape).join(',')).join('\r\n');
+
+  function longMatrix(rows) {
+    const head = ['ClassCode', 'ClassName', 'Student', 'Granularity', 'PeriodStart',
+      'PeriodEnd', 'PeriodLabel', 'DayOfWeek', 'Year', 'Month', 'MonthName', 'Time',
+      'Minutes', 'TopicsLearned', 'TopicsAttempted', 'TotalTimeInALEKS', 'ScrapedAt'];
+    const out = [head];
+    for (const r of rows.slice().sort(byPeriod)) {
+      out.push([r.classCode, r.className, r.student, r.granularity, r.periodStart,
+        r.periodEnd, r.periodLabel, r.dayOfWeek, r.year, pad2(r.month), r.monthName,
+        r.time, r.minutes, r.learned, r.attempted, r.totalTimeInAleks, r.scrapedAt]);
     }
-    return lines.join('\r\n');
+    return out;
   }
 
-  /** Students down, months across, topics learned in the cells. */
-  function buildPivotCsv(rows) {
+  /** Students down, periods across, for one granularity and one metric. */
+  function pivotMatrix(rows, gran, metric) {
+    const subset = rows.filter((r) => r.granularity === gran);
+    if (!subset.length) return null;
     const keys = [];
     const seen = new Set();
-    rows.slice().sort((a, b) => absMonth(a.year, a.month) - absMonth(b.year, b.month))
+    subset.slice().sort((a, b) => (a.periodStart || '').localeCompare(b.periodStart || ''))
       .forEach((r) => {
-        const k = monthKey(r.year, r.month);
-        if (!seen.has(k)) { seen.add(k); keys.push(k); }
+        if (!seen.has(r.periodStart)) { seen.add(r.periodStart); keys.push(r.periodStart); }
       });
+    const pick = (r) => (metric === 'minutes' ? r.minutes
+      : metric === 'attempted' ? r.attempted : r.learned);
+
     const byStudent = new Map();
-    for (const r of rows) {
+    for (const r of subset) {
       const sk = `${r.classCode}|${r.student}`;
       if (!byStudent.has(sk)) {
         byStudent.set(sk, { code: r.classCode, name: r.className, student: r.student, cells: {} });
       }
-      byStudent.get(sk).cells[monthKey(r.year, r.month)] = r.learned;
+      byStudent.get(sk).cells[r.periodStart] = pick(r);
     }
-    const lines = [['ClassCode', 'ClassName', 'Student'].concat(keys).concat(['Total']).join(',')];
+    const out = [['ClassCode', 'ClassName', 'Student'].concat(keys).concat(['Total'])];
     const sorted = Array.from(byStudent.values()).sort((a, b) =>
       (a.code || '').localeCompare(b.code || '') || a.student.localeCompare(b.student));
     for (const s of sorted) {
@@ -721,10 +946,264 @@
         if (typeof v === 'number') total += v;
         return v == null ? '' : v;
       });
-      lines.push([s.code, s.name, s.student].concat(cells).concat([total])
-        .map(csvEscape).join(','));
+      out.push([s.code, s.name, s.student].concat(cells)
+        .concat([Math.round(total * 100) / 100]));
     }
-    return lines.join('\r\n');
+    return out;
+  }
+
+  // ===========================================================================
+  // Quota ledger
+  // ---------------------------------------------------------------------------
+  // Students owe a fixed number of topics per month (32 by default). A shortfall
+  // carries forward, and the next month's topics pay off that debt BEFORE they
+  // count toward the current month. So 24 in November then 32 in December gives:
+  // December = 8 makeup + 24 applied, gradebook credit 24, balance still -8.
+  // Surplus only appears once completed - makeup exceeds the quota.
+  // ===========================================================================
+  function applyQuota(opening, completed, required, carrySurplus) {
+    const deficit = Math.max(0, -opening);
+    const makeup = Math.min(completed, deficit);
+    const applied = Math.min(Math.max(0, completed - makeup), required);
+    const surplus = Math.max(0, completed - makeup - required);
+    const raw = opening + completed - required;
+    return {
+      opening,
+      makeup,
+      applied,
+      surplus,
+      shortfall: Math.max(0, required - applied),
+      // Surpluses do not bank by default: the closing balance is clamped at 0, so
+      // only debt rolls forward and a strong month cannot excuse a later weak one.
+      // The surplus itself is still reported, just not carried.
+      closing: carrySurplus === true ? raw : Math.min(0, raw),
+    };
+  }
+
+  const studentKey = (r) => `${r.classCode}|${r.student}`;
+  const num = (v) => (typeof v === 'number' ? v : 0);
+  const round2 = (v) => Math.round(v * 100) / 100;
+
+  /** Oldest and newest scrapedAt across a set of rows, for freshness reporting. */
+  function freshness(rows) {
+    let lo = null; let hi = null;
+    for (const r of rows) {
+      const t = r.scrapedAt;
+      if (!t) continue;
+      if (lo == null || t < lo) lo = t;
+      if (hi == null || t > hi) hi = t;
+    }
+    return { oldest: lo, newest: hi };
+  }
+
+  const shortStamp = (iso8601) => (iso8601 ? iso8601.replace('T', ' ').slice(0, 16) : '');
+
+  /**
+   * Per-student, per-month ledger.
+   *
+   * Monthly totals come from month rows where they exist, otherwise from summing
+   * day rows for that calendar month (both are exact). Week rows are never used,
+   * because ALEKS aligns weeks to Sunday and they straddle month boundaries.
+   *
+   * Months that were never scraped are absent entirely, and the balance carries
+   * across the gap -- a month that WAS scraped and showed no activity counts as
+   * a real zero and costs the full quota.
+   */
+  function ledgerMatrix(rows, quota, carrySurplus) {
+    const people = new Map();
+    for (const r of rows) {
+      if (r.granularity !== 'month' && r.granularity !== 'day') continue;
+      const k = studentKey(r);
+      if (!people.has(k)) {
+        people.set(k, { classCode: r.classCode, className: r.className,
+          student: r.student, months: new Map(), days: new Map() });
+      }
+      const p = people.get(k);
+      const mk = monthKey(r.year, r.month);
+      if (r.granularity === 'month') p.months.set(mk, r);
+      else {
+        if (!p.days.has(mk)) p.days.set(mk, []);
+        p.days.get(mk).push(r);
+      }
+    }
+
+    const head = ['ClassCode', 'ClassName', 'Student', 'Year', 'Month', 'MonthName',
+      'Source', 'Quota', 'Completed', 'Attempted', 'Minutes', 'OpeningBalance',
+      'MakeupApplied', 'AppliedToMonth', 'ShortfallThisMonth', 'SurplusThisMonth',
+      'ClosingBalance', 'PercentOfQuota', 'OldestScrape', 'NewestScrape'];
+    const out = [head];
+
+    const sorted = Array.from(people.values()).sort((a, b) =>
+      (a.classCode || '').localeCompare(b.classCode || '') ||
+      a.student.localeCompare(b.student));
+
+    for (const p of sorted) {
+      const keys = Array.from(new Set(
+        Array.from(p.months.keys()).concat(Array.from(p.days.keys())))).sort();
+      let balance = 0;
+      for (const mk of keys) {
+        const [ys, ms] = mk.split('-');
+        const y = Number(ys);
+        const m = Number(ms);
+        let completed; let attempted; let minutes; let source; let src;
+        const mr = p.months.get(mk);
+        if (mr) {
+          completed = num(mr.learned);
+          attempted = num(mr.attempted);
+          minutes = num(mr.minutes);
+          source = 'month';
+          src = [mr];
+        } else {
+          const ds = p.days.get(mk) || [];
+          completed = ds.reduce((a, r) => a + num(r.learned), 0);
+          attempted = ds.reduce((a, r) => a + num(r.attempted), 0);
+          minutes = ds.reduce((a, r) => a + num(r.minutes), 0);
+          source = `day (${ds.length} day${ds.length === 1 ? '' : 's'})`;
+          src = ds;
+        }
+        const q = applyQuota(balance, completed, quota, carrySurplus);
+        balance = q.closing;
+        const f = freshness(src);
+        out.push([p.classCode, p.className, p.student, y, pad2(m), MONTH_NAMES[m - 1],
+          source, quota, completed, attempted, round2(minutes), q.opening, q.makeup,
+          q.applied, q.shortfall, q.surplus, q.closing,
+          quota ? Math.round((q.applied / quota) * 100) + '%' : '',
+          shortStamp(f.oldest), shortStamp(f.newest)]);
+      }
+    }
+    return out;
+  }
+
+  // ===========================================================================
+  // Marking periods
+  // ---------------------------------------------------------------------------
+  // One per line, as:   Name, start, end[, target]
+  //               or:   Name, end[, target]     (start = day after the previous)
+  // Dates accept YYYY-MM-DD or M/D/YYYY.
+  // ===========================================================================
+  function parseDateish(s) {
+    s = (s || '').trim();
+    let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (m) return iso({ y: +m[1], m: +m[2], d: +m[3] });
+    m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) return iso({ y: +m[3], m: +m[1], d: +m[2] });
+    return null;
+  }
+
+  const nextDay = (isoStr) => {
+    const [y, m, d] = isoStr.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + 1));
+    return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+  };
+
+  const spanDays = (a, b) => Math.round((utc({
+    y: +b.slice(0, 4), m: +b.slice(5, 7), d: +b.slice(8, 10),
+  }) - utc({
+    y: +a.slice(0, 4), m: +a.slice(5, 7), d: +a.slice(8, 10),
+  })) / 86400000) + 1;
+
+  function parseMarkingPeriods(text) {
+    const periods = [];
+    const errors = [];
+    (text || '').split(/\r?\n/).forEach((line, i) => {
+      const raw = line.trim();
+      if (!raw || raw.startsWith('#')) return;
+      const f = raw.split(',').map((x) => x.trim());
+      if (f.length < 2) { errors.push(`Line ${i + 1}: need at least "Name, end date".`); return; }
+      const name = f[0];
+      const a = parseDateish(f[1]);
+      const b = f.length > 2 ? parseDateish(f[2]) : null;
+      let start; let end; let targetField;
+      if (a && b) { start = a; end = b; targetField = f[3]; }
+      else if (a) {
+        end = a;
+        targetField = f[2];
+        const prev = periods[periods.length - 1];
+        start = prev ? nextDay(prev.end) : null;
+        if (!start) {
+          errors.push(`Line ${i + 1}: "${name}" has no start date and no earlier period ` +
+            'to follow — give it as "Name, start, end".');
+          return;
+        }
+      } else { errors.push(`Line ${i + 1}: could not read a date in "${raw}".`); return; }
+      if (end < start) { errors.push(`Line ${i + 1}: "${name}" ends before it starts.`); return; }
+      const t = targetField != null && targetField !== '' ? Number(targetField) : null;
+      periods.push({ name, start, end,
+        target: Number.isFinite(t) ? t : null });
+    });
+    return { periods, errors };
+  }
+
+  /** Default target when none is given: the monthly quota, pro-rated by length. */
+  const defaultTarget = (p, quota) =>
+    Math.round(quota * (spanDays(p.start, p.end) / 30.44));
+
+  /**
+   * Per-student, per-marking-period totals.
+   *
+   * Day rows attribute exactly. Without them, week and month rows are used only
+   * when they fall ENTIRELY inside the period -- a week spanning the boundary is
+   * excluded rather than split, and Coverage reports how much of the period the
+   * attributed rows actually account for, so partial data is visible.
+   */
+  function markingPeriodMatrix(rows, periods, quota, carrySurplus) {
+    const head = ['ClassCode', 'ClassName', 'Student', 'MarkingPeriod', 'StartDate',
+      'EndDate', 'Days', 'Source', 'CoverageDays', 'CoveragePercent', 'Target',
+      'Completed', 'Attempted', 'Minutes', 'OpeningBalance', 'MakeupApplied',
+      'AppliedToPeriod', 'ShortfallThisPeriod', 'SurplusThisPeriod', 'ClosingBalance',
+      'OldestScrape', 'NewestScrape'];
+    const out = [head];
+    if (!periods.length) return out;
+
+    const ordered = periods.slice().sort((a, b) => a.start.localeCompare(b.start));
+    const people = new Map();
+    for (const r of rows) {
+      const k = studentKey(r);
+      if (!people.has(k)) {
+        people.set(k, { classCode: r.classCode, className: r.className,
+          student: r.student, rows: [] });
+      }
+      people.get(k).rows.push(r);
+    }
+
+    const sorted = Array.from(people.values()).sort((a, b) =>
+      (a.classCode || '').localeCompare(b.classCode || '') ||
+      a.student.localeCompare(b.student));
+
+    for (const p of sorted) {
+      let balance = 0;
+      for (const mp of ordered) {
+        const inside = (r) => r.periodStart >= mp.start && r.periodEnd <= mp.end;
+        let picked = p.rows.filter((r) => r.granularity === 'day' && inside(r));
+        let source = 'day';
+        if (!picked.length) {
+          picked = p.rows.filter((r) => r.granularity === 'month' && inside(r));
+          source = 'month';
+        }
+        if (!picked.length) {
+          picked = p.rows.filter((r) => r.granularity === 'week' && inside(r));
+          source = 'week';
+        }
+        if (!picked.length) continue;
+
+        const days = spanDays(mp.start, mp.end);
+        const covered = picked.reduce((a, r) =>
+          a + spanDays(r.periodStart, r.periodEnd), 0);
+        const completed = picked.reduce((a, r) => a + num(r.learned), 0);
+        const attempted = picked.reduce((a, r) => a + num(r.attempted), 0);
+        const minutes = picked.reduce((a, r) => a + num(r.minutes), 0);
+        const target = mp.target == null ? defaultTarget(mp, quota) : mp.target;
+        const q = applyQuota(balance, completed, target, carrySurplus);
+        balance = q.closing;
+        const f = freshness(picked);
+        out.push([p.classCode, p.className, p.student, mp.name, mp.start, mp.end, days,
+          source + (mp.target == null ? ' · target derived' : ''), covered,
+          Math.round((covered / days) * 100) + '%', target, completed, attempted,
+          round2(minutes), q.opening, q.makeup, q.applied, q.shortfall, q.surplus,
+          q.closing, shortStamp(f.oldest), shortStamp(f.newest)]);
+      }
+    }
+    return out;
   }
 
   function rowsForScope(thisClassOnly) {
@@ -737,13 +1216,58 @@
   /**
    * Hand the CSV over. A blob download is the happy path, but Safari on iOS
    * treats a[download] inconsistently, so we always also copy to the clipboard
-   * and drop the text into a selectable box.
+   * and print into a selectable box.
    */
-  function deliverCsv(text, filename) {
-    if (!text || text.indexOf('\r\n') === -1) {
-      log('Nothing to export yet.', 'warn');
+  /**
+   * Render a matrix as a scrollable table inside the panel, so the data can be
+   * checked before any file is written. Long tables are capped on screen; the
+   * cap never affects what an export writes.
+   */
+  const PREVIEW_CAP = 400;
+
+  function showPreview(matrix, title, srcRows) {
+    const host = document.getElementById('aleks-tnt-preview');
+    if (!host) return;
+    host.textContent = '';
+    if (!matrix || matrix.length < 2) {
+      host.appendChild(el('div', { class: 'tnt-note', text: `${title}: nothing stored yet.` }));
       return;
     }
+    const head = matrix[0];
+    const bodyRows = matrix.slice(1);
+    const f = freshness(srcRows || []);
+    const fresh = f.newest
+      ? ` · scraped ${shortStamp(f.oldest)}${f.oldest === f.newest ? '' : ' → ' + shortStamp(f.newest)}`
+      : '';
+
+    const bar = el('div', { class: 'tnt-preview-bar' }, [
+      el('span', { class: 'tnt-note',
+        text: `${title} — ${bodyRows.length} row(s) × ${head.length} column(s)` +
+          (bodyRows.length > PREVIEW_CAP ? `, showing the first ${PREVIEW_CAP}` : '') + fresh }),
+      el('button', { class: 'tnt-btn sec', text: 'Close',
+        onclick: () => { host.textContent = ''; } }),
+    ]);
+    host.appendChild(bar);
+
+    const wrap = el('div', { class: 'tnt-preview-wrap' });
+    const table = el('table', { class: 'tnt-preview-table' });
+    const thead = el('thead');
+    thead.appendChild(el('tr', {}, head.map((h) => el('th', { text: String(h == null ? '' : h) }))));
+    table.appendChild(thead);
+    const tbody = el('tbody');
+    for (const row of bodyRows.slice(0, PREVIEW_CAP)) {
+      tbody.appendChild(el('tr', {}, row.map((c) =>
+        el('td', { text: c == null || c === '' ? '—' : String(c) }))));
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    host.appendChild(wrap);
+    host.scrollIntoView({ block: 'nearest' });
+    log(`Previewing ${title}: ${bodyRows.length} row(s).`);
+  }
+
+  function deliverCsv(text, filename) {
+    if (!text || text.indexOf('\r\n') === -1) { log('Nothing to export yet.', 'warn'); return; }
     let downloaded = false;
     try {
       const blob = new Blob(['\ufeff' + text], { type: 'text/csv;charset=utf-8;' });
@@ -767,8 +1291,7 @@
     if (!box) {
       box = document.createElement('div');
       box.id = 'aleks-tnt-csvbox';
-      const host = document.getElementById('aleks-tnt-export') || document.body;
-      host.appendChild(box);
+      (document.getElementById('aleks-tnt-export') || document.body).appendChild(box);
     }
     box.textContent = '';
     box.appendChild(el('div', { class: 'tnt-note', text: downloaded
@@ -783,65 +1306,89 @@
 
   // ===========================================================================
   // UI
+  // ---------------------------------------------------------------------------
+  // Colours come from CSS variables keyed off data-theme, so Auto / Light / Dark
+  // is a real choice. Auto defers to prefers-color-scheme.
   // ===========================================================================
   const CSS = `
-#aleks-tnt-panel{position:fixed;right:12px;bottom:12px;width:370px;max-height:84vh;
- display:flex;flex-direction:column;z-index:2147483000;background:#fff;border:1px solid #c7d0d0;
- border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.18);
- font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1f2626}
+#aleks-tnt-panel{
+ --bg:#ffffff; --fg:#1f2626; --muted:#44514f; --line:#c7d0d0; --line-soft:#dde3e3;
+ --accent:#0b6e6e; --accent-fg:#ffffff; --sunken:#f6f8f8; --status:#f1f6f6;
+ --ok:#0a6b3d; --warn:#8a5a00; --err:#a11111; --shadow:rgba(0,0,0,.18);
+ position:fixed;right:12px;bottom:12px;width:378px;max-height:84vh;display:flex;
+ flex-direction:column;z-index:2147483000;background:var(--bg);color:var(--fg);
+ border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 24px var(--shadow);
+ font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+#aleks-tnt-panel[data-theme="dark"]{
+ --bg:#182020; --fg:#e6eceb; --muted:#9fb0ae; --line:#2e3a3a; --line-soft:#2e3a3a;
+ --accent:#0e8c8c; --accent-fg:#ffffff; --sunken:#101616; --status:#101616;
+ --ok:#4cc38a; --warn:#e0a33a; --err:#ff8a8a; --shadow:rgba(0,0,0,.5)}
+@media (prefers-color-scheme:dark){
+ #aleks-tnt-panel[data-theme="auto"]{
+  --bg:#182020; --fg:#e6eceb; --muted:#9fb0ae; --line:#2e3a3a; --line-soft:#2e3a3a;
+  --accent:#0e8c8c; --accent-fg:#ffffff; --sunken:#101616; --status:#101616;
+  --ok:#4cc38a; --warn:#e0a33a; --err:#ff8a8a; --shadow:rgba(0,0,0,.5)}}
 #aleks-tnt-panel.tnt-collapsed{width:auto;max-height:none}
 #aleks-tnt-panel.tnt-collapsed .tnt-body{display:none}
-#aleks-tnt-panel.tnt-dragging{opacity:.9;user-select:none}
-#aleks-tnt-panel .tnt-head{display:flex;align-items:center;gap:8px;padding:9px 10px;
- background:#0b6e6e;color:#fff;border-radius:9px 9px 0 0;cursor:grab;touch-action:none;
- flex:0 0 auto}
+#aleks-tnt-panel.tnt-dragging{opacity:.92;user-select:none}
+#aleks-tnt-panel .tnt-head{display:flex;align-items:center;gap:6px;padding:9px 10px;
+ background:var(--accent);color:var(--accent-fg);border-radius:9px 9px 0 0;cursor:grab;
+ touch-action:none;flex:0 0 auto}
 #aleks-tnt-panel.tnt-collapsed .tnt-head{border-radius:9px}
 #aleks-tnt-panel.tnt-dragging .tnt-head{cursor:grabbing}
 #aleks-tnt-panel .tnt-head b{flex:1;font-weight:600;font-size:13px}
 #aleks-tnt-panel .tnt-head .tnt-grip{opacity:.75;font-size:14px;letter-spacing:1px}
-#aleks-tnt-panel .tnt-head button{background:transparent;border:0;color:#fff;cursor:pointer;
- font-size:14px;padding:0 4px;line-height:1}
+#aleks-tnt-panel .tnt-head button{background:transparent;border:0;color:var(--accent-fg);
+ cursor:pointer;font-size:14px;padding:0 4px;line-height:1}
 #aleks-tnt-panel .tnt-body{padding:10px;overflow:auto;flex:1 1 auto}
-#aleks-tnt-panel fieldset{border:1px solid #dde3e3;border-radius:8px;margin:0 0 10px;padding:8px}
-#aleks-tnt-panel legend{font-weight:600;font-size:12px;padding:0 4px;color:#44514f}
+#aleks-tnt-panel fieldset{border:1px solid var(--line-soft);border-radius:8px;
+ margin:0 0 10px;padding:8px}
+#aleks-tnt-panel legend{font-weight:600;font-size:12px;padding:0 4px;color:var(--muted)}
 #aleks-tnt-panel label{display:block;margin:4px 0;font-size:12px}
 #aleks-tnt-panel select,#aleks-tnt-panel input[type=text],#aleks-tnt-panel textarea{
- width:100%;padding:4px 6px;border:1px solid #c7d0d0;border-radius:6px;font-size:12px;
- background:#fff;color:#1f2626;box-sizing:border-box}
+ width:100%;padding:4px 6px;border:1px solid var(--line);border-radius:6px;font-size:12px;
+ background:var(--bg);color:var(--fg);box-sizing:border-box}
 #aleks-tnt-panel .tnt-row{display:flex;gap:6px}
 #aleks-tnt-panel .tnt-row>*{flex:1;min-width:0}
 #aleks-tnt-panel .tnt-btn{display:inline-block;margin:3px 3px 0 0;padding:6px 10px;
- border:1px solid #0b6e6e;background:#0b6e6e;color:#fff;border-radius:6px;cursor:pointer;font-size:12px}
-#aleks-tnt-panel .tnt-btn.sec{background:#fff;color:#0b6e6e}
-#aleks-tnt-panel .tnt-btn.warn{background:#fff;color:#a11;border-color:#a11}
+ border:1px solid var(--accent);background:var(--accent);color:var(--accent-fg);
+ border-radius:6px;cursor:pointer;font-size:12px}
+#aleks-tnt-panel .tnt-btn.sec{background:var(--bg);color:var(--accent)}
+#aleks-tnt-panel .tnt-btn.warn{background:var(--bg);color:var(--err);border-color:var(--err)}
 #aleks-tnt-panel .tnt-btn:disabled{opacity:.45;cursor:default}
 #aleks-tnt-panel .tnt-months{display:grid;grid-template-columns:1fr 1fr;gap:2px 8px;
  max-height:170px;overflow:auto;margin:4px 0}
 #aleks-tnt-panel .tnt-months label{margin:1px 0;white-space:nowrap}
-#aleks-tnt-panel #aleks-tnt-log{height:120px;overflow:auto;background:#f6f8f8;
- border:1px solid #e2e8e8;border-radius:6px;padding:6px;
+#aleks-tnt-panel #aleks-tnt-log{height:120px;overflow:auto;background:var(--sunken);
+ border:1px solid var(--line-soft);border-radius:6px;padding:6px;
  font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}
 #aleks-tnt-panel .tnt-log-line{white-space:pre-wrap;word-break:break-word}
-#aleks-tnt-panel .tnt-ok{color:#0a6b3d}
-#aleks-tnt-panel .tnt-warn{color:#8a5a00}
-#aleks-tnt-panel .tnt-err{color:#a11}
+#aleks-tnt-panel .tnt-ok{color:var(--ok)}
+#aleks-tnt-panel .tnt-warn{color:var(--warn)}
+#aleks-tnt-panel .tnt-err{color:var(--err)}
 #aleks-tnt-panel .tnt-status{font-size:12px;margin:0 0 8px;padding:6px;border-radius:6px;
- background:#f1f6f6}
-#aleks-tnt-panel .tnt-note{font-size:11px;color:#44514f;margin:4px 0}
+ background:var(--status)}
+#aleks-tnt-panel .tnt-note{font-size:11px;color:var(--muted);margin:4px 0}
 #aleks-tnt-panel .tnt-chk{display:flex;align-items:center;gap:6px}
 #aleks-tnt-panel .tnt-chk input{width:auto}
 #aleks-tnt-panel #aleks-tnt-csvbox textarea{font:11px ui-monospace,Menlo,monospace}
-@media (prefers-color-scheme:dark){
- #aleks-tnt-panel{background:#182020;color:#e6eceb;border-color:#2e3a3a}
- #aleks-tnt-panel fieldset{border-color:#2e3a3a}
- #aleks-tnt-panel legend,#aleks-tnt-panel .tnt-note{color:#9fb0ae}
- #aleks-tnt-panel select,#aleks-tnt-panel input,#aleks-tnt-panel textarea{
-  background:#101616;color:#e6eceb;border-color:#2e3a3a}
- #aleks-tnt-panel #aleks-tnt-log,#aleks-tnt-panel .tnt-status{background:#101616;border-color:#2e3a3a}
- #aleks-tnt-panel .tnt-btn.sec{background:#182020;color:#5bc8c8}
- #aleks-tnt-panel .tnt-btn.warn{background:#182020;color:#ff8a8a;border-color:#ff8a8a}
-}
-@media (max-width:480px){ #aleks-tnt-panel{width:min(94vw,370px)} }
+#aleks-tnt-panel .tnt-export-row{display:flex;align-items:center;gap:6px;margin-top:4px}
+#aleks-tnt-panel .tnt-export-label{flex:1;font-size:12px;min-width:0}
+#aleks-tnt-panel .tnt-export-row .tnt-btn{margin:0}
+#aleks-tnt-panel .tnt-preview-bar{display:flex;align-items:center;gap:6px;margin-top:8px}
+#aleks-tnt-panel .tnt-preview-bar .tnt-note{flex:1;margin:0}
+#aleks-tnt-panel .tnt-preview-bar .tnt-btn{margin:0}
+#aleks-tnt-panel .tnt-preview-wrap{max-height:230px;overflow:auto;border:1px solid var(--line);
+ border-radius:6px;background:var(--sunken);margin-top:4px}
+#aleks-tnt-panel .tnt-preview-table{border-collapse:collapse;font:11px/1.35 ui-monospace,
+ SFMono-Regular,Menlo,monospace;white-space:nowrap}
+#aleks-tnt-panel .tnt-preview-table th,#aleks-tnt-panel .tnt-preview-table td{
+ border-bottom:1px solid var(--line-soft);border-right:1px solid var(--line-soft);
+ padding:3px 6px;text-align:left}
+#aleks-tnt-panel .tnt-preview-table thead th{position:sticky;top:0;background:var(--accent);
+ color:var(--accent-fg);z-index:1;font-weight:600}
+#aleks-tnt-panel .tnt-preview-table tbody tr:nth-child(even){background:var(--status)}
+@media (max-width:480px){#aleks-tnt-panel{width:min(94vw,378px)}}
 `;
 
   function el(tag, attrs, kids) {
@@ -872,12 +1419,16 @@
     return out;
   }
 
+  const THEME_ICON = { auto: '◐', light: '☀', dark: '☾' };
+
+  function applyTheme(panel) {
+    panel.setAttribute('data-theme', prefs().theme || 'auto');
+  }
+
   /**
-   * Make the panel draggable by its header, and remember where it was put.
-   *
-   * The header is both the drag handle and the collapse toggle, so we track how
-   * far the pointer travelled and swallow the click that follows a real drag --
-   * otherwise every reposition would also collapse the panel.
+   * Make the panel draggable by its header, remembering where it was put.
+   * The header is also the collapse toggle, so we measure travel and swallow
+   * the click that ends a real drag — otherwise every move would collapse it.
    */
   function makeDraggable(panel, handle) {
     let startX = 0; let startY = 0; let originLeft = 0; let originTop = 0;
@@ -914,27 +1465,20 @@
       window.addEventListener('pointercancel', onUp);
     });
 
-    // Swallow the click that ends a genuine drag, so it does not also toggle.
     handle.addEventListener('click', (e) => {
       if (moved > 5) { e.stopPropagation(); e.preventDefault(); moved = 0; }
     }, true);
   }
 
-  /** Position by left/top, clamped so the panel can never be dragged off-screen. */
+  /** Position by left/top, clamped so the panel cannot be dragged off-screen. */
   function applyPos(panel, left, top) {
-    const w = panel.offsetWidth || 370;
-    const h = panel.offsetHeight || 80;
+    const w = panel.offsetWidth || 378;
     const maxL = Math.max(0, window.innerWidth - Math.min(w, window.innerWidth));
-    const maxT = Math.max(0, window.innerHeight - 40); // always leave the header reachable
+    const maxT = Math.max(0, window.innerHeight - 40); // keep the header reachable
     panel.style.left = Math.min(Math.max(0, left), maxL) + 'px';
     panel.style.top = Math.min(Math.max(0, top), maxT) + 'px';
     panel.style.right = 'auto';
     panel.style.bottom = 'auto';
-  }
-
-  function restorePos(panel) {
-    const p = prefs().pos;
-    if (p && Number.isFinite(p.left) && Number.isFinite(p.top)) applyPos(panel, p.left, p.top);
   }
 
   function buildPanel() {
@@ -943,16 +1487,30 @@
 
     const p = prefs();
     const panel = el('div', { id: 'aleks-tnt-panel' });
+    panel.setAttribute('data-theme', p.theme || 'auto');
     if (p.collapsed) panel.classList.add('tnt-collapsed');
 
-    // --- header (drag handle + collapse) -------------------------------------
-    const caret = el('button', { id: 'aleks-tnt-caret', title: 'Collapse or expand',
+    // --- header ---------------------------------------------------------------
+    const themeBtn = el('button', { title: `Theme: ${p.theme}`,
+      text: THEME_ICON[p.theme] || '◐' });
+    themeBtn.onclick = (e) => {
+      e.stopPropagation();
+      const order = ['auto', 'light', 'dark'];
+      const next = order[(order.indexOf(prefs().theme) + 1) % order.length];
+      setPrefs({ theme: next });
+      applyTheme(panel);
+      themeBtn.textContent = THEME_ICON[next];
+      themeBtn.title = `Theme: ${next}`;
+      const sel = document.getElementById('tnt-theme-select');
+      if (sel) sel.value = next;
+    };
+    const caret = el('button', { title: 'Collapse or expand',
       text: p.collapsed ? '▸' : '▾' });
     const head = el('div', { class: 'tnt-head', title: 'Drag to move' }, [
       el('span', { class: 'tnt-grip', text: '⠿' }),
       el('b', { text: 'ALEKS Time & Topic' }),
-      el('button', { title: 'Reset position',
-        text: '⤢',
+      themeBtn,
+      el('button', { title: 'Reset position', text: '⤢',
         onclick: (e) => {
           e.stopPropagation();
           setPrefs({ pos: null });
@@ -974,19 +1532,23 @@
     panel.appendChild(body);
     body.appendChild(el('div', { class: 'tnt-status', id: 'aleks-tnt-status' }));
 
-    // --- class ---------------------------------------------------------------
+    // --- class ----------------------------------------------------------------
     const fsC = el('fieldset', {}, [el('legend', { text: 'Class' })]);
     const codeIn = el('input', { type: 'text', id: 'aleks-tnt-code', placeholder: 'Class code' });
     const nameIn = el('input', { type: 'text', id: 'aleks-tnt-name', placeholder: 'Class name' });
     codeIn.value = detectClassCode();
     nameIn.value = detectClassName();
-    codeIn.onchange = () => { setState({ codeOverride: codeIn.value.trim().toUpperCase() || null }); renderStatus(); };
-    nameIn.onchange = () => { setState({ nameOverride: nameIn.value.trim() || null }); renderStatus(); };
+    codeIn.onchange = () => {
+      setState({ codeOverride: codeIn.value.trim().toUpperCase() || null }); renderStatus();
+    };
+    nameIn.onchange = () => {
+      setState({ nameOverride: nameIn.value.trim() || null }); renderStatus();
+    };
     fsC.appendChild(el('label', { text: 'Code (identity)' }, [codeIn]));
     fsC.appendChild(el('label', { text: 'Name (label)' }, [nameIn]));
     fsC.appendChild(el('div', { class: 'tnt-note',
-      text: 'Both are read from the page. The code is what distinguishes two ' +
-            'sections with the same name — rows are stored under it.' }));
+      text: 'The code is what distinguishes two sections sharing a name — rows ' +
+            'are stored under it.' }));
     fsC.appendChild(el('button', { class: 'tnt-btn sec', text: 'Re-detect',
       onclick: () => {
         setState({ codeOverride: null, nameOverride: null });
@@ -996,18 +1558,37 @@
       } }));
     body.appendChild(fsC);
 
-    // --- months --------------------------------------------------------------
+    // --- breakdown ------------------------------------------------------------
+    const fsG = el('fieldset', {}, [el('legend', { text: 'Breakdown' })]);
+    for (const g of GRANS) {
+      const box = el('input', { type: 'checkbox' });
+      box.checked = (p.granularities || []).indexOf(g) >= 0;
+      box.onchange = () => {
+        const cur = new Set(prefs().granularities || []);
+        if (box.checked) cur.add(g); else cur.delete(g);
+        setPrefs({ granularities: GRANS.filter((x) => cur.has(x)) });
+        renderStatus();
+      };
+      fsG.appendChild(el('label', { class: 'tnt-chk' }, [
+        box, el('span', { text: g.charAt(0).toUpperCase() + g.slice(1) }),
+      ]));
+    }
+    fsG.appendChild(el('div', { class: 'tnt-note',
+      text: 'Each ticked breakdown is a separate pass over the same months. ' +
+            'Day and week cost the same number of page loads as month — the ' +
+            'table just returns more columns.' }));
+    body.appendChild(fsG);
+
+    // --- months ---------------------------------------------------------------
     const fsM = el('fieldset', {}, [el('legend', { text: 'Months' })]);
     const sm = select(monthOpts(), p.startMonth, onRangeChange);
     const sy = select(yearOpts(), p.startYear, onRangeChange);
     const em = select(monthOpts(), p.endMonth, onRangeChange);
     const ey = select(yearOpts(), p.endYear, onRangeChange);
-    const r1 = el('div', { class: 'tnt-row' }, [
-      el('label', { text: 'From' }, [sm]), el('label', { text: ' ' }, [sy])]);
-    const r2 = el('div', { class: 'tnt-row' }, [
-      el('label', { text: 'To' }, [em]), el('label', { text: ' ' }, [ey])]);
-    fsM.appendChild(r1);
-    fsM.appendChild(r2);
+    fsM.appendChild(el('div', { class: 'tnt-row' }, [
+      el('label', { text: 'From' }, [sm]), el('label', { text: ' ' }, [sy])]));
+    fsM.appendChild(el('div', { class: 'tnt-row' }, [
+      el('label', { text: 'To' }, [em]), el('label', { text: ' ' }, [ey])]));
 
     const skipBox = el('input', { type: 'checkbox' });
     skipBox.checked = !!p.skipJuly;
@@ -1033,7 +1614,7 @@
       text: 'Untick any month to skip it — the selection need not be contiguous.' }));
     body.appendChild(fsM);
 
-    // --- run -----------------------------------------------------------------
+    // --- run ------------------------------------------------------------------
     const fsR = el('fieldset', {}, [el('legend', { text: 'Run' })]);
     fsR.appendChild(el('label', { text: 'Pace' }, [
       select([['slow', 'Slow (gentlest)'], ['normal', 'Normal'], ['fast', 'Fast']], p.speed,
@@ -1045,8 +1626,7 @@
       }),
     ]));
     fsR.appendChild(el('div', { class: 'tnt-note',
-      text: 'ALEKS caps a range at 20 weeks, so at most 4 months fit in one query. ' +
-            'Fewer queries means fewer table reloads.' }));
+      text: 'ALEKS caps a range at 20 weeks, so at most 4 months fit in one query.' }));
     fsR.appendChild(el('button', { class: 'tnt-btn', id: 'tnt-start',
       text: 'Scrape this class', onclick: startRun }));
     fsR.appendChild(el('button', { class: 'tnt-btn warn', id: 'tnt-stop',
@@ -1056,37 +1636,180 @@
             'Results accumulate per class code.' }));
     body.appendChild(fsR);
 
-    // --- export --------------------------------------------------------------
+    // --- gradebook ------------------------------------------------------------
+    const fsQ = el('fieldset', {}, [el('legend', { text: 'Gradebook' })]);
+    const quotaIn = el('input', { type: 'text', inputmode: 'numeric' });
+    quotaIn.value = String(p.monthlyQuota);
+    quotaIn.onchange = () => {
+      const v = Number(quotaIn.value);
+      if (!Number.isFinite(v) || v < 0) { quotaIn.value = String(prefs().monthlyQuota); return; }
+      setPrefs({ monthlyQuota: v });
+      log(`Monthly quota set to ${v} topics.`);
+    };
+    fsQ.appendChild(el('label', { text: 'Topics required per month' }, [quotaIn]));
+    fsQ.appendChild(el('div', { class: 'tnt-note',
+      text: 'A shortfall carries forward: next month\u2019s topics pay off the debt ' +
+            'before counting toward that month, so 24 then 32 gives 8 makeup + ' +
+            '24 applied and the balance stays at \u22128.' }));
+
+    const carryBox = el('input', { type: 'checkbox' });
+    carryBox.checked = prefs().carrySurplus === true;
+    carryBox.onchange = () => setPrefs({ carrySurplus: carryBox.checked });
+    fsQ.appendChild(el('label', { class: 'tnt-chk' }, [
+      carryBox, el('span', { text: 'Carry surplus forward' }),
+    ]));
+    fsQ.appendChild(el('div', { class: 'tnt-note',
+      text: 'Off (default): surpluses do not bank \u2014 only debt rolls forward, so ' +
+            '40 in October does not excuse 24 in November. On: an over-quota month ' +
+            'banks credit against later shortfalls.' }));
+
+    const mpIn = el('textarea', { rows: '4', id: 'tnt-mp-input', spellcheck: 'false',
+      placeholder: 'MP1, 2026-08-25, 2026-11-07\nMP2, 2027-01-26\nMP3, 2027-04-02, 40' });
+    mpIn.value = p.markingPeriods || '';
+    const mpNote = el('div', { class: 'tnt-note', id: 'tnt-mp-note' });
+    const refreshMpNote = () => {
+      const { periods, errors } = parseMarkingPeriods(mpIn.value);
+      const q = Number(prefs().monthlyQuota) || 0;
+      mpNote.textContent = errors.length
+        ? errors.join(' ')
+        : (periods.length
+          ? periods.map((x) => `${x.name}: ${x.start}→${x.end} (target ` +
+              `${x.target == null ? defaultTarget(x, q) + ', derived' : x.target})`).join('\n')
+          : 'No marking periods defined.');
+      mpNote.style.whiteSpace = 'pre-wrap';
+      mpNote.style.color = errors.length ? 'var(--err)' : 'var(--muted)';
+    };
+    mpIn.onchange = () => { setPrefs({ markingPeriods: mpIn.value }); refreshMpNote(); };
+    mpIn.oninput = refreshMpNote;
+    fsQ.appendChild(el('label', { text: 'Marking periods' }, [mpIn]));
+    fsQ.appendChild(el('div', { class: 'tnt-note',
+      text: 'One per line: "Name, start, end" or "Name, end" to continue from the ' +
+            'previous one. Add a number for a custom target. Dates as YYYY-MM-DD ' +
+            'or M/D/YYYY.' }));
+    fsQ.appendChild(mpNote);
+    refreshMpNote();
+    body.appendChild(fsQ);
+
+    // --- export ---------------------------------------------------------------
     const fsE = el('fieldset', { id: 'aleks-tnt-export' }, [el('legend', { text: 'Export' })]);
     fsE.appendChild(el('div', { id: 'tnt-data-note', class: 'tnt-note' }));
-    fsE.appendChild(el('button', { class: 'tnt-btn', text: 'CSV · all classes',
-      onclick: () => deliverCsv(buildLongCsv(rowsForScope(false)), 'aleks-time-topics-all.csv') }));
-    fsE.appendChild(el('button', { class: 'tnt-btn sec', text: 'CSV · this class',
-      onclick: () => deliverCsv(buildLongCsv(rowsForScope(true)),
-        `aleks-time-topics-${String(classId()).replace(/\W+/g, '-')}.csv`) }));
-    fsE.appendChild(el('button', { class: 'tnt-btn sec', text: 'CSV · pivot (learned)',
-      onclick: () => deliverCsv(buildPivotCsv(rowsForScope(false)), 'aleks-topics-learned-pivot.csv') }));
+
+    // Each dataset gets a Preview and a Download, sharing one matrix builder so
+    // what you see is exactly what the file will contain.
+    const stamp = () => new Date().toISOString().slice(0, 10);
+    const datasets = [
+      { label: 'All classes',
+        rows: () => rowsForScope(false),
+        matrix: (r) => longMatrix(r),
+        file: () => `aleks-time-topics-all-${stamp()}.csv` },
+      { label: 'This class',
+        rows: () => rowsForScope(true),
+        matrix: (r) => longMatrix(r),
+        file: () => `aleks-time-topics-${String(classId()).replace(/\W+/g, '-')}-${stamp()}.csv` },
+      { label: 'Monthly ledger',
+        rows: () => rowsForScope(false),
+        matrix: (r) => ledgerMatrix(r, Number(prefs().monthlyQuota) || 0,
+          prefs().carrySurplus),
+        file: () => `aleks-monthly-ledger-${stamp()}.csv` },
+      { label: 'Marking periods',
+        rows: () => rowsForScope(false),
+        matrix: (r) => {
+          const { periods, errors } = parseMarkingPeriods(prefs().markingPeriods);
+          errors.forEach((e) => log(e, 'warn'));
+          if (!periods.length) { log('No marking periods defined.', 'warn'); return [[]]; }
+          return markingPeriodMatrix(r, periods, Number(prefs().monthlyQuota) || 0,
+            prefs().carrySurplus);
+        },
+        file: () => `aleks-marking-periods-${stamp()}.csv` },
+    ];
+    for (const ds of datasets) {
+      fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
+        el('span', { class: 'tnt-export-label', text: ds.label }),
+        el('button', { class: 'tnt-btn sec', text: 'Preview',
+          onclick: () => {
+            const r = ds.rows();
+            showPreview(ds.matrix(r), ds.label, r);
+          } }),
+        el('button', { class: 'tnt-btn', text: 'Download',
+          onclick: () => {
+            const m = ds.matrix(ds.rows());
+            if (!m || m.length < 2) { log('Nothing to export yet.', 'warn'); return; }
+            deliverCsv(matrixToCsv(m), ds.file());
+          } }),
+      ]));
+    }
+
+    fsE.appendChild(el('div', { class: 'tnt-row' }, [
+      el('label', { text: 'Pivot by' }, [
+        select(GRANS.map((g) => [g, g]), p.pivotGran,
+          (e) => setPrefs({ pivotGran: e.target.value })),
+      ]),
+      el('label', { text: 'Value' }, [
+        select([['learned', 'Topics learned'], ['attempted', 'Topics attempted'],
+          ['minutes', 'Minutes']], p.pivotMetric,
+        (e) => setPrefs({ pivotMetric: e.target.value })),
+      ]),
+    ]));
+    const pivotOf = () => {
+      const q = prefs();
+      return { m: pivotMatrix(rowsForScope(false), q.pivotGran, q.pivotMetric), q };
+    };
+    fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('span', { class: 'tnt-export-label', text: 'Pivot' }),
+      el('button', { class: 'tnt-btn sec', text: 'Preview',
+        onclick: () => {
+          const { m, q } = pivotOf();
+          showPreview(m, `Pivot · ${q.pivotGran} · ${q.pivotMetric}`, rowsForScope(false));
+        } }),
+      el('button', { class: 'tnt-btn', text: 'Download',
+        onclick: () => {
+          const { m, q } = pivotOf();
+          if (!m) { log(`No ${q.pivotGran} rows stored yet.`, 'warn'); return; }
+          deliverCsv(matrixToCsv(m), `aleks-pivot-${q.pivotGran}-${q.pivotMetric}.csv`);
+        } }),
+    ]));
+
+    fsE.appendChild(el('div', { id: 'aleks-tnt-preview' }));
     fsE.appendChild(el('button', { class: 'tnt-btn warn', text: 'Clear data',
       onclick: () => {
         if (window.confirm('Delete every scraped row from storage?')) {
           store.set(KEY_DATA, []);
+          const prev = document.getElementById('aleks-tnt-preview');
+          if (prev) prev.textContent = '';
           renderStatus();
           log('Stored data cleared.', 'warn');
         }
       } }));
     body.appendChild(fsE);
 
-    // --- log -----------------------------------------------------------------
+    // --- display --------------------------------------------------------------
+    const fsD = el('fieldset', {}, [el('legend', { text: 'Display' })]);
+    const themeSel = select([['auto', 'Auto (follow system)'], ['light', 'Light'],
+      ['dark', 'Dark']], p.theme, (e) => {
+      setPrefs({ theme: e.target.value });
+      applyTheme(panel);
+      themeBtn.textContent = THEME_ICON[e.target.value];
+      themeBtn.title = `Theme: ${e.target.value}`;
+    });
+    themeSel.id = 'tnt-theme-select';
+    fsD.appendChild(el('label', { text: 'Theme' }, [themeSel]));
+    body.appendChild(fsD);
+
+    // --- log ------------------------------------------------------------------
     body.appendChild(el('fieldset', {}, [
       el('legend', { text: 'Log' }), el('div', { id: 'aleks-tnt-log' }),
     ]));
 
     document.body.appendChild(panel);
-    restorePos(panel);
+    const pos = prefs().pos;
+    if (pos && Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+      applyPos(panel, pos.left, pos.top);
+    }
     makeDraggable(panel, head);
     window.addEventListener('resize', () => {
+      if (!prefs().pos) return;
       const r = panel.getBoundingClientRect();
-      if (prefs().pos) applyPos(panel, r.left, r.top); // re-clamp into the new viewport
+      applyPos(panel, r.left, r.top); // re-clamp into the new viewport
     });
     renderMonthGrid();
     renderStatus();
@@ -1100,7 +1823,8 @@
     const sel = p.selected ? new Set(p.selected) : null;
     grid.textContent = '';
     if (!cands.length) {
-      grid.appendChild(el('div', { class: 'tnt-note', text: 'The end month is before the start month.' }));
+      grid.appendChild(el('div', { class: 'tnt-note',
+        text: 'The end month is before the start month.' }));
       return;
     }
     for (const c of cands) {
@@ -1131,21 +1855,27 @@
     const st = getState();
     const rows = allRows();
     const classes = new Set(rows.map((r) => r.classCode));
-    const months = selectedMonths().length;
-    const batches = planBatches().length;
+    const jobs = planJobs().length;
 
     let head;
-    if (st.active) head = `Running — query ${(st.batchIndex || 0) + 1}/${(st.batches || []).length}.`;
+    if (st.active) head = `Running — query ${(st.jobIndex || 0) + 1}/${(st.jobs || []).length}.`;
     else if (st.error) head = 'Stopped: ' + st.error;
     else if (st.done) head = 'Last run finished.';
     else head = 'Idle.';
 
     const code = detectClassCode();
-    s.textContent = `${head} ${months} month(s) → ${batches} quer${batches === 1 ? 'y' : 'ies'}. ` +
+    s.textContent = `${head} ${selectedMonths().length} month(s) × ` +
+      `${activeGrans().join('/')} → ${jobs} quer${jobs === 1 ? 'y' : 'ies'}. ` +
       `Class: ${detectClassName() || '?'}${code ? ' · ' + code : ' · no code found'}.`;
 
     const note = document.getElementById('tnt-data-note');
-    if (note) note.textContent = `${rows.length} row(s) stored across ${classes.size} class(es).`;
+    if (note) {
+      const byGran = GRANS.map((g) => {
+        const n = rows.filter((r) => r.granularity === g).length;
+        return n ? `${n} ${g}` : null;
+      }).filter(Boolean).join(', ') || 'none';
+      note.textContent = `${rows.length} row(s) across ${classes.size} class(es) — ${byGran}.`;
+    }
     const start = document.getElementById('tnt-start');
     const stop = document.getElementById('tnt-stop');
     if (start) start.disabled = !!st.active;
@@ -1157,13 +1887,11 @@
   // ---------------------------------------------------------------------------
   // ALEKS is a single-page app on a hash route, so switching reports mutates
   // only the fragment: no load, and this script is not re-run. We watch
-  // hashchange and history for that, and rely on the stored state machine for
-  // genuine reloads.
+  // hashchange and history for that, and rely on stored state for real reloads.
   // ===========================================================================
   async function init() {
     if (!onReportRoute()) return;
-    const found = await waitFor(() => $(SEL.table) || $(SEL.periodGroup), 60000, 500);
-    if (!found) return;
+    if (!await waitFor(() => $(SEL.table) || $(SEL.periodGroup), 60000, 500)) return;
     buildPanel();
     log('Panel ready — Time & Topic report detected.');
     bootstrap();
