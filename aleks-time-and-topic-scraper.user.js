@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.8.0
+// @version      2.8.1
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
-// @author       CDSD
+// @author       NOD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
 // @updateURL    https://raw.githubusercontent.com/nod103/aleks-time-and-topic-scraper/main/aleks-time-and-topic-scraper.user.js
 // @downloadURL  https://raw.githubusercontent.com/nod103/aleks-time-and-topic-scraper/main/aleks-time-and-topic-scraper.user.js
@@ -1132,6 +1132,51 @@
    * across the gap -- a month that WAS scraped and showed no activity counts as
    * a real zero and costs the full quota.
    */
+  /**
+   * True while a calendar month is still running, or has not started.
+   * The requirement for such a month is not due, so it is not counted as debt.
+   */
+  function monthIsUnfinished(y, m, now) {
+    const d = now || new Date();
+    const curY = d.getFullYear();
+    const curM = d.getMonth() + 1;
+    return y > curY || (y === curY && m >= curM);
+  }
+
+  /**
+   * Days still available in a month that has not finished, counting today.
+   * 0 for a month already over.
+   */
+  function daysLeftIn(y, m, now) {
+    const d = now || new Date();
+    if (!monthIsUnfinished(y, m, d)) return 0;
+    const lastDay = new Date(y, m, 0).getDate();
+    if (y > d.getFullYear() || m > (d.getMonth() + 1)) return lastDay;  // not started
+    return Math.max(0, lastDay - d.getDate() + 1);
+  }
+
+  /** School-year month order: August first, July last. */
+  const SCHOOL_MONTHS = [8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7];
+
+  /**
+   * Per-month rules, entirely the teacher's. Nothing is inferred: a month is
+   * counted unless it is switched off, and its requirement is the base quota
+   * unless a number is typed for it.
+   *
+   *   { "8": { on: false },            August not counted at all
+   *     "6": { on: true, quota: 16 } } June needs 16 instead of the base
+   */
+  function monthRules() {
+    const raw = prefs().monthRules || {};
+    const out = {};
+    for (const m of SCHOOL_MONTHS) {
+      const r = raw[m] || raw[String(m)] || {};
+      const q = (r.quota === '' || r.quota == null) ? null : Number(r.quota);
+      out[m] = { on: r.on !== false, quota: Number.isFinite(q) ? q : null };
+    }
+    return out;
+  }
+
   /** The quota that applies to a given calendar month. */
   const quotaFor = (month, base, overrides) =>
     (overrides && overrides[month] != null ? overrides[month] : base);
@@ -1878,7 +1923,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.8.0'],
+      ['Scraper version', '2.8.1'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
