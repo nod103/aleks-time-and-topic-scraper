@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.7.1
+// @version      2.7.2
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -168,7 +168,6 @@
       collapsed: false,
       sections: {},             // key -> true when open; absent means closed
       aliases: {},              // class code -> friendly label, e.g. "Period 4"
-      quotaOverrides: '',       // "Aug=0, Jun=16" -- short months
       classKeys: [],            // class keys ticked for a multi-class run
       monthRules: {},           // month -> {on, quota}; set by the teacher only
       exportScope: 'all',       // 'all' | 'class' -- governs every export action
@@ -1133,87 +1132,9 @@
    * across the gap -- a month that WAS scraped and showed no activity counts as
    * a real zero and costs the full quota.
    */
-  /**
-   * Per-month quota overrides, for short months. "Aug=0, Jun=16" means nothing
-   * is required in August and 16 in June; every other month uses the base quota.
-   * A quota of 0 requires nothing, but work done still pays down an earlier
-   * deficit, so a short month can be a catch-up month.
-   */
-  /**
-   * True while a calendar month is still running, or has not started.
-   * The requirement for such a month is not due, so it is not counted as debt.
-   */
-  function monthIsUnfinished(y, m, now) {
-    const d = now || new Date();
-    const curY = d.getFullYear();
-    const curM = d.getMonth() + 1;
-    return y > curY || (y === curY && m >= curM);
-  }
-
-  /**
-   * Days still available in a month that has not finished, counting today.
-   * 0 for a month already over.
-   */
-  function daysLeftIn(y, m, now) {
-    const d = now || new Date();
-    if (!monthIsUnfinished(y, m, d)) return 0;
-    const lastDay = new Date(y, m, 0).getDate();
-    if (y > d.getFullYear() || m > (d.getMonth() + 1)) return lastDay;  // not started
-    return Math.max(0, lastDay - d.getDate() + 1);
-  }
-
-  /** School-year month order: August first, July last. */
-  const SCHOOL_MONTHS = [8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7];
-
-  /**
-   * Per-month rules, entirely the teacher's. Nothing is inferred: a month is
-   * counted unless it is switched off, and its requirement is the base quota
-   * unless a number is typed for it.
-   *
-   *   { "8": { on: false },            August not counted at all
-   *     "6": { on: true, quota: 16 } } June needs 16 instead of the base
-   */
-  function monthRules() {
-    const raw = prefs().monthRules || {};
-    const out = {};
-    for (const m of SCHOOL_MONTHS) {
-      const r = raw[m] || raw[String(m)] || {};
-      const q = (r.quota === '' || r.quota == null) ? null : Number(r.quota);
-      out[m] = { on: r.on !== false, quota: Number.isFinite(q) ? q : null };
-    }
-    return out;
-  }
-
-  /** month -> required topics, for months that are counted at all. */
-  function quotaMap(base) {
-    const rules = monthRules();
-    const map = {};
-    for (const m of SCHOOL_MONTHS) if (rules[m].on) map[m] = rules[m].quota == null ? base : rules[m].quota;
-    return map;
-  }
-
-  const monthCounted = (m) => monthRules()[m] !== undefined && monthRules()[m].on;
-
-  function parseQuotaOverrides(text) {
-    const map = {};
-    const errors = [];
-    for (const part of String(text || '').split(/[,;\n]+/)) {
-      const t = part.trim();
-      if (!t || t.startsWith('#')) continue;
-      const m = t.match(/^([A-Za-z]{3,9})\.?\s*[=:]\s*(\d{1,3})$/);
-      if (!m) { errors.push(`Could not read quota override "${t}" \u2014 use Aug=0, Jun=16.`); continue; }
-      const pre = m[1].toLowerCase().slice(0, 3);
-      const idx = MONTH_NAMES.findIndex((n) => n.toLowerCase().startsWith(pre));
-      if (idx < 0) { errors.push(`"${m[1]}" is not a month.`); continue; }
-      map[idx + 1] = Number(m[2]);
-    }
-    return { map, errors };
-  }
-
   /** The quota that applies to a given calendar month. */
   const quotaFor = (month, base, overrides) =>
-    (overrides && overrides[month] != null && month !== '__off'
-      ? overrides[month] : base);
+    (overrides && overrides[month] != null ? overrides[month] : base);
 
   /** The override object the ledger wants, built from the teacher's rules. */
   function ledgerOverrides(base) {
@@ -1957,7 +1878,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.7.1'],
+      ['Scraper version', '2.7.2'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -3024,12 +2945,6 @@
           log('Every month counted, all at the base quota.', 'ok'); } }),
     ]));
     renderQuotaGrid();
-
-    fsQ.appendChild(el('div', { class: 'tnt-note',
-      text: 'Months needing a different number, comma separated \u2014 ' +
-            '"Aug=0, Jun=16". Everything else uses the quota above. A month set ' +
-            'to 0 requires nothing, but work done there still pays off an ' +
-            'earlier deficit, so a short month can be a catch-up month.' }));
 
 
     const carryBox = el('input', { type: 'checkbox' });
