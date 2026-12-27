@@ -954,7 +954,7 @@
    * Exports are built as a matrix ([header, ...rows]) and only then serialised.
    * That keeps CSV quoting in one place and lets the preview render real table
    * cells — important here, because every student name contains a comma
-   * ("Delacroix Mbeki, Amara"), so round-tripping through CSV text would mean
+   * ("Delacroix Mbeki, Amara" style), so round-tripping through CSV text would mean
    * escaping and unescaping the same values in opposite directions.
    */
   const matrixToCsv = (m) => m.map((row) => row.map(csvEscape).join(',')).join('\r\n');
