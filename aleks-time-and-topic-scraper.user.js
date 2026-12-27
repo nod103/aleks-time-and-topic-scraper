@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.6.0
+// @version      2.6.1
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -1944,7 +1944,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.6.0'],
+      ['Scraper version', '2.6.1'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -2443,6 +2443,7 @@
 #aleks-tnt-panel .tnt-chart-host{overflow:auto;max-width:100%;margin:6px 0;
  border:1px solid var(--line-soft);border-radius:6px;background:var(--surface-chart,transparent)}
 #aleks-tnt-panel .tnt-chart-host svg{display:block}
+#aleks-tnt-panel .tnt-sub{font-size:12px;font-weight:600;margin:10px 0 2px}
 #aleks-tnt-panel .tnt-quota-grid{display:grid;grid-template-columns:repeat(3,1fr);
  gap:3px 6px;margin:6px 0}
 #aleks-tnt-panel .tnt-quota-row{display:flex;align-items:center;gap:4px;margin:0;
@@ -2762,72 +2763,6 @@
         box, el('span', { text: g.charAt(0).toUpperCase() + g.slice(1) }),
       ]));
     }
-    // Every month is listed with its own switch and number. Nothing is assumed
-    // about which months are short -- the app has no opinion, the teacher sets
-    // each one.
-    const monthGridHost = el('div', { class: 'tnt-quota-grid', id: 'tnt-quota-grid' });
-
-    const writeRule = (m, patch) => {
-      const all = Object.assign({}, prefs().monthRules || {});
-      all[m] = Object.assign({ on: true, quota: null }, all[m] || {}, patch);
-      setPrefs({ monthRules: all });
-    };
-
-    const renderQuotaGrid = () => {
-      monthGridHost.textContent = '';
-      const base = Number(prefs().monthlyQuota) || 0;
-      const rules = monthRules();
-      for (const m of SCHOOL_MONTHS) {
-        const r = rules[m];
-        const on = el('input', { type: 'checkbox', 'aria-label':
-          `Count ${MONTH_NAMES[m - 1]}` });
-        on.checked = r.on;
-        const num = el('input', { type: 'number', min: '0', max: '999',
-          class: 'tnt-quota-num', placeholder: String(base),
-          'aria-label': `Topics required in ${MONTH_NAMES[m - 1]}` });
-        num.value = r.quota == null ? '' : String(r.quota);
-        num.disabled = !r.on;
-        on.onchange = () => {
-          writeRule(m, { on: on.checked });
-          num.disabled = !on.checked;
-          renderQuotaGrid();
-          log(`${MONTH_NAMES[m - 1]} ${on.checked ? 'counted' : 'not counted'}.`, 'ok');
-        };
-        num.onchange = () => {
-          const v = num.value.trim();
-          writeRule(m, { quota: v === '' ? null : Math.max(0, Number(v) || 0) });
-          log(v === '' ? `${MONTH_NAMES[m - 1]} uses the base quota (${base}).`
-            : `${MONTH_NAMES[m - 1]} requires ${Math.max(0, Number(v) || 0)}.`, 'ok');
-          renderQuotaGrid();
-        };
-        const row = el('label', { class: 'tnt-quota-row' + (r.on ? '' : ' tnt-off') }, [on]);
-        row.appendChild(el('span', { class: 'tnt-quota-m',
-          text: MONTH_NAMES[m - 1].slice(0, 3) }));
-        row.appendChild(num);
-        monthGridHost.appendChild(row);
-      }
-    };
-
-    fsG.appendChild(el('div', { class: 'tnt-note',
-      text: 'Each month, your call. Untick a month to leave it out of the ledger ' +
-            'entirely \u2014 no requirement, no effect on the balance. Leave a ' +
-            'number blank to use the quota above, or type one for that month. ' +
-            'A month set to 0 requires nothing, but work done in it still pays ' +
-            'off an earlier deficit.' }));
-    fsG.appendChild(monthGridHost);
-    fsG.appendChild(el('div', { class: 'tnt-export-row' }, [
-      el('button', { class: 'tnt-btn sec', text: 'Count every month',
-        onclick: () => { setPrefs({ monthRules: {} }); renderQuotaGrid(); renderStatus();
-          log('Every month counted, all at the base quota.', 'ok'); } }),
-    ]));
-    renderQuotaGrid();
-
-    fsG.appendChild(el('div', { class: 'tnt-note',
-      text: 'Months needing a different number, comma separated \u2014 ' +
-            '"Aug=0, Jun=16". Everything else uses the quota above. A month set ' +
-            'to 0 requires nothing, but work done there still pays off an ' +
-            'earlier deficit, so a short month can be a catch-up month.' }));
-
     fsG.appendChild(el('div', { class: 'tnt-note',
       text: 'Each ticked breakdown is a separate pass over the same months. ' +
             'Day and week cost the same number of page loads as month — the ' +
@@ -2916,12 +2851,82 @@
       if (!Number.isFinite(v) || v < 0) { quotaIn.value = String(prefs().monthlyQuota); return; }
       setPrefs({ monthlyQuota: v });
       log(`Monthly quota set to ${v} topics.`);
+      renderQuotaGrid();   // the per-month placeholders show the base
+      renderStatus();
     };
     fsQ.appendChild(el('label', { text: 'Topics required per month' }, [quotaIn]));
     fsQ.appendChild(el('div', { class: 'tnt-note',
       text: 'A shortfall carries forward: next month\u2019s topics pay off the debt ' +
             'before counting toward that month, so 24 then 32 gives 8 makeup + ' +
             '24 applied and the balance stays at \u22128.' }));
+
+    // Every month is listed with its own switch and number. Nothing is assumed
+    // about which months are short -- the app has no opinion, the teacher sets
+    // each one.
+    const monthGridHost = el('div', { class: 'tnt-quota-grid', id: 'tnt-quota-grid' });
+
+    const writeRule = (m, patch) => {
+      const all = Object.assign({}, prefs().monthRules || {});
+      all[m] = Object.assign({ on: true, quota: null }, all[m] || {}, patch);
+      setPrefs({ monthRules: all });
+    };
+
+    const renderQuotaGrid = () => {
+      monthGridHost.textContent = '';
+      const base = Number(prefs().monthlyQuota) || 0;
+      const rules = monthRules();
+      for (const m of SCHOOL_MONTHS) {
+        const r = rules[m];
+        const on = el('input', { type: 'checkbox', 'aria-label':
+          `Count ${MONTH_NAMES[m - 1]}` });
+        on.checked = r.on;
+        const num = el('input', { type: 'number', min: '0', max: '999',
+          class: 'tnt-quota-num', placeholder: String(base),
+          'aria-label': `Topics required in ${MONTH_NAMES[m - 1]}` });
+        num.value = r.quota == null ? '' : String(r.quota);
+        num.disabled = !r.on;
+        on.onchange = () => {
+          writeRule(m, { on: on.checked });
+          num.disabled = !on.checked;
+          renderQuotaGrid();
+          log(`${MONTH_NAMES[m - 1]} ${on.checked ? 'counted' : 'not counted'}.`, 'ok');
+        };
+        num.onchange = () => {
+          const v = num.value.trim();
+          writeRule(m, { quota: v === '' ? null : Math.max(0, Number(v) || 0) });
+          log(v === '' ? `${MONTH_NAMES[m - 1]} uses the base quota (${base}).`
+            : `${MONTH_NAMES[m - 1]} requires ${Math.max(0, Number(v) || 0)}.`, 'ok');
+          renderQuotaGrid();
+        };
+        const row = el('label', { class: 'tnt-quota-row' + (r.on ? '' : ' tnt-off') }, [on]);
+        row.appendChild(el('span', { class: 'tnt-quota-m',
+          text: MONTH_NAMES[m - 1].slice(0, 3) }));
+        row.appendChild(num);
+        monthGridHost.appendChild(row);
+      }
+    };
+
+    fsQ.appendChild(el('div', { class: 'tnt-sub', text: 'Required topics, month by month' }));
+    fsQ.appendChild(el('div', { class: 'tnt-note',
+      text: 'Each month, your call. Untick a month to leave it out of the ledger ' +
+            'entirely \u2014 no requirement, no effect on the balance. Leave a ' +
+            'number blank to use the quota above, or type one for that month. ' +
+            'A month set to 0 requires nothing, but work done in it still pays ' +
+            'off an earlier deficit.' }));
+    fsQ.appendChild(monthGridHost);
+    fsQ.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('button', { class: 'tnt-btn sec', text: 'Count every month',
+        onclick: () => { setPrefs({ monthRules: {} }); renderQuotaGrid(); renderStatus();
+          log('Every month counted, all at the base quota.', 'ok'); } }),
+    ]));
+    renderQuotaGrid();
+
+    fsQ.appendChild(el('div', { class: 'tnt-note',
+      text: 'Months needing a different number, comma separated \u2014 ' +
+            '"Aug=0, Jun=16". Everything else uses the quota above. A month set ' +
+            'to 0 requires nothing, but work done there still pays off an ' +
+            'earlier deficit, so a short month can be a catch-up month.' }));
+
 
     const carryBox = el('input', { type: 'checkbox' });
     carryBox.checked = prefs().carrySurplus === true;
