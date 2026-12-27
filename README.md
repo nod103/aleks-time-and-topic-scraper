@@ -52,6 +52,10 @@ manual.
 
 ## Using it
 
+The panel's sections follow the order you work in: **Class → Breakdown → Months →
+Gradebook → Run → Student report → Export → Display → Log.** Breakdown and Months are
+open by default; the rest start closed and remember whether you opened them.
+
 ### 1. Check the class
 
 The panel shows the detected **class code** (e.g. `XLAXU-VD4FU`), which is **read-only**.
@@ -180,26 +184,56 @@ period the attributed rows actually account for, so partial data is visible rath
 silently understated. **For marking periods that do not align to month boundaries (like
 one ending Jan 26), scrape at day granularity** — otherwise coverage will be poor.
 
-### 8. Export
+### 8. Student report
 
-Each dataset has a **Preview** and a **Download** button. Preview renders the exact
-rows the file would contain as a scrollable table inside the panel (first 400 rows on
-screen; downloads are never capped), so you can check the data before writing anything.
+Pick a student in **Student report** and a window opens with everything about them in
+one place:
 
-There are two exports, and **each one contains everything** — the per-period rows, the
-monthly ledger and the marking-period figures in a single file, so nothing needs
-cross-referencing against a second download.
+- a chart of each month's **true** topic count against the quota line, with the part
+  that was makeup shown separately and the carried deficit hanging below zero;
+- the same figures as a table — Did, Makeup, Counted, Short, Over, Balance per month;
+- **Download SVG** (vector, so it stays sharp and editable in Illustrator, Figma, Docs
+  or Slides) and a CSV of just that student.
 
-| Dataset | Output |
+Clicking any student's row in the export preview opens the same report.
+
+The chart answers the question the spreadsheet makes you reconstruct: *they did 40 in
+December, so why are they still behind?* The orange band is the eight that went to
+paying off November, the blue is what actually counted, and the red bar below the line
+is what still carries forward.
+
+### 9. Export
+
+Everything lives under one **Scope** so the files can never disagree with each other:
+
+| Control | Effect |
 | --- | --- |
-| **All classes** | One row per student per period, every class collected. |
-| **This class** | The same, limited to the current class code. |
-| **Pivot** | An extra view of the same data: students down, periods across. Choose the granularity (month/week/day) and the value (topics learned, topics attempted, or minutes), with a row total. |
+| **Scope** | All classes, or this class only. Governs the preview, the CSV and the XLSX alike. |
+| **View** | What Preview and the CSV show: every record, monthly + balance, or a pivot. |
+| **Pivot by / Value** | Only shown for the pivot view. Value can be topics learned, attempted, **learned / attempted** in one cell, or minutes. |
+
+**Download XLSX** gives the whole picture for that scope, one tab each:
+
+| Tab | What's on it |
+| --- | --- |
+| **Rows** | One record per line — student × period. The tab to run your own formulas against. |
+| **Monthly** | The true figures *beside* the running balance: Completed, Attempted, Minutes, Opening, Makeup, Applied, Shortfall, Surplus, Closing. |
+| **Pivot day / week / month** | One tab per granularity you actually scraped, so week and month sit in the same file. Students down, periods across, with a row total. |
+| **Marking periods** | Per student per marking period, with how much of the period the scraped rows actually cover. |
+| **Info** | When it was generated, the scrape window, row counts, the quota and carry setting, and the marking-period definitions. |
+
+**Preview** renders the selected view as a scrollable table inside the panel (first 400
+rows on screen; downloads are never capped). **CSV of this view** writes just that one
+view, for Sheets.
 
 The ledger and marking-period columns **repeat** across every row of the month or period
-they describe. That is deliberate denormalisation: filter the file to
+they describe, on the Rows tab. That is deliberate denormalisation: filter to
 `Granularity = month` and you have the ledger on its own; filter to one `MarkingPeriod`
 and you have that period's figures.
+
+The XLSX is written by about 150 lines in the script rather than a library — an `.xlsx`
+is a ZIP of XML, and the entries are stored uncompressed, which Excel, LibreOffice and
+Sheets all accept. No CDN fetch on every ALEKS page load, and it works offline.
 
 Downloads also copy to the clipboard and print into a selectable text box, because
 Safari on iOS handles `a[download]` inconsistently.
@@ -262,6 +296,12 @@ Re-scraping a period replaces that cell, so refreshing stale months is just a ma
 re-running them.
 
 ---
+
+### Progress
+
+A bar under the status line fills as the run proceeds, showing how many queries are
+done, the percentage, how many are left and a time estimate from the average query so
+far. It turns green when the run completes and red if it stops.
 
 ## Panel controls
 

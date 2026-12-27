@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.3.0
+// @version      2.4.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -168,6 +168,8 @@
       collapsed: false,
       sections: {},             // key -> true when open; absent means closed
       aliases: {},              // class code -> friendly label, e.g. "Period 4"
+      exportScope: 'all',       // 'all' | 'class' -- governs every export action
+      exportView: 'rows',       // 'rows' | 'monthly' | 'pivot' (preview and CSV)
       pos: null,                // {left, top}, persisted across reloads
     }, stored);
     // While the user has not pinned a range, the school year is COMPUTED rather
@@ -907,7 +909,7 @@
     const shown = displayName(code, name);
     setState({
       active: true, done: false, error: null,
-      jobs, jobIndex: 0,
+      jobs, jobIndex: 0, startedAt: Date.now(),
       classCode: code || name || '(unknown class)',
       className: name || '',
       classLabel: [shown, code].filter(Boolean).join(' · '),
@@ -981,8 +983,16 @@
       .forEach((r) => {
         if (!seen.has(r.periodStart)) { seen.add(r.periodStart); keys.push(r.periodStart); }
       });
-    const pick = (r) => (metric === 'minutes' ? r.minutes
-      : metric === 'attempted' ? r.attempted : r.learned);
+    // 'combined' shows learned/attempted in one cell, as ALEKS prints it.
+    const pick = (r) => {
+      if (metric === 'minutes') return r.minutes;
+      if (metric === 'attempted') return r.attempted;
+      if (metric === 'combined') {
+        if (r.learned == null && r.attempted == null) return null;
+        return `${r.learned == null ? '' : r.learned}/${r.attempted == null ? '' : r.attempted}`;
+      }
+      return r.learned;
+    };
 
     const byStudent = new Map();
     for (const r of subset) {
@@ -992,7 +1002,9 @@
       }
       byStudent.get(sk).cells[r.periodStart] = pick(r);
     }
-    const out = [['ClassCode', 'ClassName', 'Student'].concat(keys).concat(['Total'])];
+    const out = [['ClassCode', 'ClassName', 'Student'].concat(keys)
+      .concat(['Total', 'ExportedAt'])];
+    const exportedAt = new Date().toISOString();
     const sorted = Array.from(byStudent.values()).sort((a, b) =>
       (a.code || '').localeCompare(b.code || '') || a.student.localeCompare(b.student));
     for (const s of sorted) {
@@ -1002,8 +1014,9 @@
         if (typeof v === 'number') total += v;
         return v == null ? '' : v;
       });
+      // A combined cell is text, so a numeric total would be meaningless there.
       out.push([s.code, displayName(s.code, s.name), s.student].concat(cells)
-        .concat([Math.round(total * 100) / 100]));
+        .concat([metric === 'combined' ? '' : Math.round(total * 100) / 100, exportedAt]));
     }
     return out;
   }
@@ -1374,9 +1387,20 @@
     thead.appendChild(el('tr', {}, head.map((h) => el('th', { text: String(h == null ? '' : h) }))));
     table.appendChild(thead);
     const tbody = el('tbody');
+    // Every matrix this panel builds puts ClassCode first and Student third, so
+    // a preview row can open that student's report.
+    const ciCode = head.indexOf('ClassCode');
+    const ciStudent = head.indexOf('Student');
+    const clickable = ciCode >= 0 && ciStudent >= 0;
     for (const row of bodyRows.slice(0, PREVIEW_CAP)) {
-      tbody.appendChild(el('tr', {}, row.map((c) =>
-        el('td', { text: c == null || c === '' ? '—' : String(c) }))));
+      const tr = el('tr', {}, row.map((c) =>
+        el('td', { text: c == null || c === '' ? '—' : String(c) })));
+      if (clickable && row[ciStudent]) {
+        tr.className = 'tnt-clickable';
+        tr.title = `Open the report for ${row[ciStudent]}`;
+        tr.onclick = () => showStudentReport(`${row[ciCode]}|${row[ciStudent]}`);
+      }
+      tbody.appendChild(tr);
     }
     table.appendChild(tbody);
     wrap.appendChild(table);
@@ -1421,6 +1445,545 @@
     box.appendChild(ta);
     box.appendChild(el('button', { class: 'tnt-btn sec', text: 'Select all',
       onclick: () => { ta.focus(); ta.select(); } }));
+  }
+
+  // ===========================================================================
+  // XLSX writer
+  // ---------------------------------------------------------------------------
+  // An .xlsx is a ZIP of OOXML parts. Entries are written STORED (uncompressed)
+  // so no deflate implementation is needed -- Excel, LibreOffice and Google
+  // Sheets all accept that. Hand-rolled on purpose: pulling SheetJS in over
+  // @require would fetch ~900 KB of third-party code into every ALEKS page load,
+  // alongside student data, and would not work offline.
+  // ===========================================================================
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  const bytesOf = (str) => new TextEncoder().encode(str);
+
+  function dosDateTime(d) {
+    return {
+      time: ((d.getHours() & 31) << 11) | ((d.getMinutes() & 63) << 5) |
+        (Math.floor(d.getSeconds() / 2) & 31),
+      date: (((d.getFullYear() - 1980) & 127) << 9) | (((d.getMonth() + 1) & 15) << 5) |
+        (d.getDate() & 31),
+    };
+  }
+
+  /** files: [{name, data: Uint8Array}] -> Uint8Array of a ZIP archive. */
+  function zipStore(files) {
+    const { time, date } = dosDateTime(new Date());
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    const u16 = (v) => [v & 0xFF, (v >>> 8) & 0xFF];
+    const u32 = (v) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
+
+    for (const f of files) {
+      const name = bytesOf(f.name);
+      const crc = crc32(f.data);
+      const local = [].concat(u32(0x04034b50), u16(20), u16(0), u16(0), u16(time), u16(date),
+        u32(crc), u32(f.data.length), u32(f.data.length), u16(name.length), u16(0));
+      chunks.push(new Uint8Array(local), name, f.data);
+      central.push({ name, crc, size: f.data.length, offset });
+      offset += local.length + name.length + f.data.length;
+    }
+    const cdStart = offset;
+    for (const c of central) {
+      const hdr = [].concat(u32(0x02014b50), u16(20), u16(20), u16(0), u16(0), u16(time),
+        u16(date), u32(c.crc), u32(c.size), u32(c.size), u16(c.name.length),
+        u16(0), u16(0), u16(0), u16(0), u32(0), u32(c.offset));
+      chunks.push(new Uint8Array(hdr), c.name);
+      offset += hdr.length + c.name.length;
+    }
+    chunks.push(new Uint8Array([].concat(u32(0x06054b50), u16(0), u16(0),
+      u16(central.length), u16(central.length), u32(offset - cdStart), u32(cdStart), u16(0))));
+
+    const out = new Uint8Array(chunks.reduce((a, c) => a + c.length, 0));
+    let at = 0;
+    for (const c of chunks) { out.set(c, at); at += c.length; }
+    return out;
+  }
+
+  const xmlEsc = (v) => String(v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;')
+    // Control characters are illegal in XML 1.0 and would corrupt the file.
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+
+  /** 0 -> A, 25 -> Z, 26 -> AA. */
+  function colName(i) {
+    let s2 = '';
+    let n = i;
+    for (;;) {
+      s2 = String.fromCharCode(65 + (n % 26)) + s2;
+      n = Math.floor(n / 26) - 1;
+      if (n < 0) break;
+    }
+    return s2;
+  }
+
+  function sheetXml(matrix) {
+    const rows = matrix.map((row, r) => {
+      const cells = row.map((v, c) => {
+        if (v == null || v === '') return '';
+        const ref = colName(c) + (r + 1);
+        if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${ref}"><v>${v}</v></c>`;
+        return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`;
+      }).join('');
+      return `<row r="${r + 1}">${cells}</row>`;
+    }).join('');
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" ' +
+      'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+      `<sheetData>${rows}</sheetData></worksheet>`;
+  }
+
+  /** sheets: [{name, matrix}] -> Uint8Array of an .xlsx file. */
+  function buildXlsx(sheets) {
+    const safe = [];
+    const used = new Set();
+    for (const sh of sheets) {
+      // Excel sheet names: at most 31 chars, none of : \ / ? * [ ], and unique.
+      let n = String(sh.name).replace(/[:\\/?*[\]]/g, ' ').slice(0, 31).trim() || 'Sheet';
+      let i = 2;
+      while (used.has(n.toLowerCase())) n = `${n.slice(0, 28)} ${i++}`;
+      used.add(n.toLowerCase());
+      safe.push({ name: n, matrix: sh.matrix });
+    }
+
+    const files = [
+      { name: '[Content_Types].xml', data: bytesOf(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+        '<Default Extension="xml" ContentType="application/xml"/>' +
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+        safe.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ` +
+          'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>').join('') +
+        '</Types>') },
+      { name: '_rels/.rels', data: bytesOf(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+        '</Relationships>') },
+      { name: 'xl/workbook.xml', data: bytesOf(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' +
+        safe.map((sh, i) => `<sheet name="${xmlEsc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') +
+        '</sheets></workbook>') },
+      { name: 'xl/_rels/workbook.xml.rels', data: bytesOf(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        safe.map((_, i) => `<Relationship Id="rId${i + 1}" ` +
+          'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" ' +
+          `Target="worksheets/sheet${i + 1}.xml"/>`).join('') +
+        '</Relationships>') },
+    ];
+    safe.forEach((sh, i) => files.push({ name: `xl/worksheets/sheet${i + 1}.xml`,
+      data: bytesOf(sheetXml(sh.matrix)) }));
+    return zipStore(files);
+  }
+
+  /** Download arbitrary bytes, with the same iOS caveats as the CSV path. */
+  function deliverBytes(bytes, filename, mime) {
+    try {
+      const blob = new Blob([bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 4000);
+      log(`${filename} downloaded (${Math.round(bytes.length / 1024)} KB).`, 'ok');
+      return true;
+    } catch (e) {
+      log(`Could not download ${filename}: ${e.message}`, 'err');
+      return false;
+    }
+  }
+
+  // ===========================================================================
+  // Workbook assembly
+  // ---------------------------------------------------------------------------
+  // One .xlsx with a tab per view, so the true monthly figures and the running
+  // balance sit side by side instead of in separate downloads.
+  // ===========================================================================
+  function monthlyMatrix(records) {
+    const head = ['ClassCode', 'ClassName', 'Student', 'Year', 'Month', 'MonthName',
+      'Source', 'Quota', 'Completed', 'Attempted', 'Minutes', 'OpeningBalance',
+      'MakeupApplied', 'AppliedToMonth', 'ShortfallThisMonth', 'SurplusThisMonth',
+      'ClosingBalance', 'PercentOfQuota', 'OldestScrape', 'NewestScrape', 'ExportedAt'];
+    const exportedAt = new Date().toISOString();
+    const out = [head];
+    for (const r of records) {
+      out.push([r.classCode, displayName(r.classCode, r.className), r.student, r.y,
+        pad2(r.m), MONTH_NAMES[r.m - 1], r.source, r.quota, r.completed, r.attempted,
+        r.minutes, r.q.opening, r.q.makeup, r.q.applied, r.q.shortfall, r.q.surplus,
+        r.q.closing, r.quota ? Math.round((r.q.applied / r.quota) * 100) / 100 : '',
+        shortStamp(r.oldest), shortStamp(r.newest), exportedAt]);
+    }
+    return out;
+  }
+
+  function markingPeriodMatrix(records) {
+    const head = ['ClassCode', 'ClassName', 'Student', 'MarkingPeriod', 'StartDate',
+      'EndDate', 'Days', 'Source', 'CoverageDays', 'CoveragePercent', 'Target',
+      'Completed', 'Attempted', 'Minutes', 'OpeningBalance', 'MakeupApplied',
+      'AppliedToPeriod', 'ShortfallThisPeriod', 'SurplusThisPeriod', 'ClosingBalance',
+      'ExportedAt'];
+    const exportedAt = new Date().toISOString();
+    const out = [head];
+    for (const r of records) {
+      out.push([r.classCode, displayName(r.classCode, r.className), r.student, r.mp.name,
+        r.mp.start, r.mp.end, r.days, r.source, r.covered, r.coverage, r.target,
+        r.completed, r.attempted, r.minutes, r.q.opening, r.q.makeup, r.q.applied,
+        r.q.shortfall, r.q.surplus, r.q.closing, exportedAt]);
+    }
+    return out;
+  }
+
+  function infoMatrix(rows, periods) {
+    const p = prefs();
+    const f = freshness(rows);
+    const classes = new Map();
+    rows.forEach((r) => classes.set(r.classCode, displayName(r.classCode, r.className)));
+    const counts = GRANS.map((g) => [`Rows (${g})`, rows.filter((r) => r.granularity === g).length]);
+    return [
+      ['Field', 'Value'],
+      ['Generated', new Date().toISOString()],
+      ['Source', 'ALEKS Class Time & Topic report'],
+      ['Scraper version', '2.4.0'],
+      ['Oldest scrape in this export', shortStamp(f.oldest)],
+      ['Newest scrape in this export', shortStamp(f.newest)],
+      ['Total rows', rows.length],
+    ].concat(counts).concat([
+      ['Classes', Array.from(classes.entries()).map(([c, n]) => `${n} (${c})`).join('; ')],
+      ['Monthly quota', Number(p.monthlyQuota) || 0],
+      ['Carry surplus forward', p.carrySurplus === true ? 'yes' : 'no'],
+      ['Marking periods', periods.length
+        ? periods.map((x) => `${x.name} ${x.start}..${x.end}`).join('; ') : 'none defined'],
+      ['Note', 'A blank topic count means ALEKS reported no data for that period, ' +
+        'which is not the same as zero. Months never scraped are absent from the ' +
+        'Monthly tab and the balance carries across the gap.'],
+    ]);
+  }
+
+  function buildWorkbook(rows) {
+    const p = prefs();
+    const quota = Number(p.monthlyQuota) || 0;
+    const carry = p.carrySurplus;
+    const { periods, errors } = parseMarkingPeriods(p.markingPeriods);
+    errors.forEach((e) => log(e, 'warn'));
+    const led = ledgerRecords(rows, quota, carry);
+    const mps = markingPeriodRecords(rows, periods, quota, carry);
+    const sheets = [
+      { name: 'Rows', matrix: combinedMatrix(rows) },
+      { name: 'Monthly', matrix: monthlyMatrix(led) },
+    ];
+    // A pivot tab for every granularity that actually has rows, so one workbook
+    // can be pivoted by week AND by month rather than only by the dropdown's
+    // current pick. The dropdown still chooses the metric.
+    for (const g of GRANS) {
+      const m = pivotMatrix(rows, g, p.pivotMetric);
+      if (m) sheets.push({ name: `Pivot ${g}`, matrix: m });
+    }
+    if (sheets.length === 2) sheets.push({ name: 'Pivot', matrix: [['Nothing scraped yet']] });
+    sheets.push(
+      { name: 'Marking periods', matrix: mps.length ? markingPeriodMatrix(mps)
+        : [['No marking periods defined, or no rows fall inside them']] },
+      { name: 'Info', matrix: infoMatrix(rows, periods) });
+    return sheets;
+  }
+
+  // ===========================================================================
+  // Chart
+  // ---------------------------------------------------------------------------
+  // One student, months across. Each column is the TRUE number of topics done
+  // that month, split into makeup / applied / surplus so "did 40 but 8 was
+  // makeup" is visible; the quota is a reference line; the carried deficit hangs
+  // below the zero line. Both measures are counts of topics, so they share one
+  // axis -- never a second y-scale.
+  // ===========================================================================
+  const CHART = {
+    light: { surface: '#ffffff', ink: '#191919', ink2: '#666666', grid: '#e7e7e7',
+      applied: '#257de0', makeup: '#f47230', surplus: '#00b894', deficit: '#dc3c3d' },
+    dark: { surface: '#182020', ink: '#efefef', ink2: '#9c9c9c', grid: '#303030',
+      applied: '#338ced', makeup: '#e76624', surplus: '#00a888', deficit: '#dc3c3d' },
+  };
+
+  function chartTheme() {
+    const t = prefs().theme;
+    if (t === 'dark') return CHART.dark;
+    if (t === 'light') return CHART.light;
+    return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+      ? CHART.dark : CHART.light;
+  }
+
+  const svgEsc = xmlEsc;
+
+  /**
+   * records: ledger records for ONE student, in month order.
+   * Returns SVG markup, standalone so it can be saved straight to a file.
+   */
+  function buildChartSvg(records, title, subtitle) {
+    const c = chartTheme();
+    const quota = records.length ? records[0].quota : 0;
+    const n = records.length;
+    const colW = 58;
+    const padL = 46;
+    // Right gutter holds the quota label outside the plot, so it can never land
+    // on top of the last column's value.
+    const padR = quota > 0 ? 62 : 16;
+    const padT = 62;
+    const padB = 54;
+    const plotW = Math.max(n * colW, 180);
+    const plotH = 220;
+
+    // Only legend entries that actually appear in this student's data.
+    const legend = [['Applied to month', c.applied, records.some((r) => r.q.applied > 0)],
+      ['Makeup', c.makeup, records.some((r) => r.q.makeup > 0)],
+      ['Above quota', c.surplus, records.some((r) => r.q.surplus > 0)],
+      ['Carried deficit', c.deficit, records.some((r) => r.q.closing < 0)]]
+      .filter((x) => x[2]);
+    // ~6.2px per character at font-size 10, plus the swatch and the gap.
+    const legendW = legend.reduce((a, x) => a + 24 + x[0].length * 6.2, 0);
+
+    const W = Math.max(padL + plotW + padR, padL + Math.ceil(legendW) + 8);
+    const H = padT + plotH + padB;
+
+    const maxTop = Math.max(quota, ...records.map((r) => r.completed), 1);
+    const minBot = Math.min(0, ...records.map((r) => r.q.closing));
+    const hi = Math.ceil(maxTop * 1.12);
+    const lo = Math.floor(minBot * 1.1) - (minBot < 0 ? 2 : 0);
+    const span = (hi - lo) || 1;
+    const y = (v) => padT + plotH - ((v - lo) / span) * plotH;
+    const zeroY = y(0);
+
+    const parts = [];
+    parts.push(`<rect width="${W}" height="${H}" fill="${c.surface}"/>`);
+    parts.push(`<text x="${padL}" y="24" fill="${c.ink}" font-size="14" ` +
+      `font-weight="600" font-family="system-ui,sans-serif">${svgEsc(title)}</text>`);
+    if (subtitle) {
+      parts.push(`<text x="${padL}" y="41" fill="${c.ink2}" font-size="11" ` +
+        `font-family="system-ui,sans-serif">${svgEsc(subtitle)}</text>`);
+    }
+
+    // Gridlines and y labels at a round step.
+    const step = span <= 24 ? 4 : span <= 60 ? 8 : span <= 120 ? 16 : 32;
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+      const yy = y(v);
+      parts.push(`<line x1="${padL}" y1="${yy}" x2="${padL + plotW}" y2="${yy}" ` +
+        `stroke="${c.grid}" stroke-width="1"/>`);
+      parts.push(`<text x="${padL - 7}" y="${yy + 3.5}" fill="${c.ink2}" font-size="10" ` +
+        `text-anchor="end" font-family="system-ui,sans-serif">${v}</text>`);
+    }
+    // Zero baseline, stronger than the grid.
+    parts.push(`<line x1="${padL}" y1="${zeroY}" x2="${padL + plotW}" y2="${zeroY}" ` +
+      `stroke="${c.ink2}" stroke-width="1.5"/>`);
+    // Quota reference line.
+    if (quota > 0) {
+      parts.push(`<line x1="${padL}" y1="${y(quota)}" x2="${padL + plotW}" y2="${y(quota)}" ` +
+        `stroke="${c.ink}" stroke-width="2" stroke-dasharray="5 4" opacity="0.75"/>`);
+      parts.push(`<text x="${padL + plotW + 6}" y="${y(quota) + 3.5}" fill="${c.ink}" ` +
+        `font-size="10" font-family="system-ui,sans-serif">quota ${quota}</text>`);
+    }
+
+    const barW = Math.min(30, colW - 18);
+    records.forEach((r, i) => {
+      const cx = padL + i * colW + colW / 2;
+      const x = cx - barW / 2;
+      // Stack upward from zero: makeup, then applied, then surplus. A 2px gap
+      // between segments keeps them legible without a stroke.
+      let cursor = 0;
+      const seg = (val, fill, label) => {
+        if (!val) return;
+        const yTop = y(cursor + val);
+        const h = Math.max(1, y(cursor) - yTop - 2);
+        parts.push(`<rect x="${x}" y="${yTop}" width="${barW}" height="${h}" ` +
+          `fill="${fill}" rx="2"><title>${svgEsc(label)}</title></rect>`);
+        cursor += val;
+      };
+      seg(r.q.makeup, c.makeup, `${r.student}: ${r.q.makeup} makeup topics paying off ` +
+        `an opening balance of ${r.q.opening}`);
+      seg(r.q.applied, c.applied, `${r.student}: ${r.q.applied} of ${r.quota} applied to ` +
+        `${MONTH_NAMES[r.m - 1]}`);
+      seg(r.q.surplus, c.surplus, `${r.student}: ${r.q.surplus} above the quota`);
+
+      // The true total, labelled directly -- the relief rule, since several
+      // fills sit below 3:1 on a light surface.
+      if (r.completed > 0) {
+        parts.push(`<text x="${cx}" y="${y(r.completed) - 7}" fill="${c.ink}" ` +
+          `font-size="11" font-weight="600" text-anchor="middle" ` +
+          `font-family="system-ui,sans-serif">${r.completed}</text>`);
+      }
+      // Carried deficit, below the baseline.
+      if (r.q.closing < 0) {
+        const yb = y(r.q.closing);
+        parts.push(`<rect x="${x + barW * 0.2}" y="${zeroY}" width="${barW * 0.6}" ` +
+          `height="${Math.max(1, yb - zeroY)}" fill="${c.deficit}" rx="2">` +
+          `<title>${svgEsc(`${r.student}: carrying ${r.q.closing} into the next month`)}` +
+          `</title></rect>`);
+        parts.push(`<text x="${cx}" y="${yb + 12}" fill="${c.deficit}" font-size="10" ` +
+          `font-weight="600" text-anchor="middle" ` +
+          `font-family="system-ui,sans-serif">${r.q.closing}</text>`);
+      }
+      parts.push(`<text x="${cx}" y="${padT + plotH + 16}" fill="${c.ink2}" ` +
+        `font-size="10" text-anchor="middle" font-family="system-ui,sans-serif">` +
+        `${MONTH_NAMES[r.m - 1].slice(0, 3)}</text>`);
+      parts.push(`<text x="${cx}" y="${padT + plotH + 28}" fill="${c.ink2}" ` +
+        `font-size="9" text-anchor="middle" font-family="system-ui,sans-serif">` +
+        `${String(r.y).slice(2)}</text>`);
+    });
+
+    // Legend: identity is never carried by colour alone.
+    let lx = padL;
+    const ly = H - 14;
+    for (const [label, fill] of legend) {
+      parts.push(`<rect x="${lx}" y="${ly - 8}" width="9" height="9" fill="${fill}" rx="2"/>`);
+      parts.push(`<text x="${lx + 13}" y="${ly}" fill="${c.ink2}" font-size="10" ` +
+        `font-family="system-ui,sans-serif">${svgEsc(label)}</text>`);
+      lx += 24 + label.length * 6.2;
+    }
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" ` +
+      `viewBox="0 0 ${W} ${H}" role="img" aria-label="${svgEsc(title + '. ' + (subtitle || ''))}">` +
+      parts.join('') + '</svg>';
+  }
+
+  /** Ledger records grouped by student, for the chart's picker. */
+  function ledgerByStudent(rows) {
+    const p = prefs();
+    const recs = ledgerRecords(rows, Number(p.monthlyQuota) || 0, p.carrySurplus);
+    const byStudent = new Map();
+    for (const r of recs) {
+      const k = `${r.classCode}|${r.student}`;
+      if (!byStudent.has(k)) byStudent.set(k, []);
+      byStudent.get(k).push(r);
+    }
+    return byStudent;
+  }
+
+  // ===========================================================================
+  // Student report
+  // ---------------------------------------------------------------------------
+  // Everything about one student in one place: the chart, then the month-by-month
+  // figures behind it. The table is also the chart's table view, which the
+  // palette's relief rule requires on a light surface.
+  // ===========================================================================
+  const REPORT_COLS = ['Month', 'Did', 'Makeup', 'Counted', 'Short', 'Over', 'Balance'];
+
+  function reportRows(recs) {
+    return recs.map((r) => [
+      `${MONTH_NAMES[r.m - 1].slice(0, 3)} ${r.y}`,
+      r.completed, r.q.makeup, r.q.applied, r.q.shortfall, r.q.surplus, r.q.closing,
+    ]);
+  }
+
+  function closeStudentReport() {
+    const m = document.getElementById('aleks-tnt-modal');
+    if (m) m.remove();
+    document.removeEventListener('keydown', reportKeydown, true);
+  }
+
+  function reportKeydown(e) {
+    if (e.key === 'Escape') { e.stopPropagation(); closeStudentReport(); }
+  }
+
+  /** key: "CLASSCODE|Student Name" */
+  function showStudentReport(key) {
+    const by = ledgerByStudent(rowsForScope(false));
+    const recs = by.get(key);
+    if (!recs || !recs.length) {
+      log('No monthly figures for that student yet.', 'warn');
+      return;
+    }
+    closeStudentReport();
+    const r0 = recs[0];
+    const who = r0.student;
+    const where = displayName(r0.classCode, r0.className) || r0.classCode;
+    const closing = recs[recs.length - 1].q.closing;
+    const total = recs.reduce((a, r) => a + (r.completed || 0), 0);
+    const title = `${who} \u00b7 ${where}`;
+    const sub = `${total} topics across ${recs.length} month(s), quota ${r0.quota}. ` +
+      (closing < 0 ? `Carrying ${closing} into the next month.` : 'Up to date.');
+    const svg = buildChartSvg(recs, title, sub);
+
+    const card = el('div', { class: 'tnt-modal-card', role: 'dialog', 'aria-modal': 'true',
+      'aria-label': `Report for ${title}` });
+    const head = el('div', { class: 'tnt-modal-head' }, [
+      el('div', {}, [
+        el('div', { class: 'tnt-modal-title', text: title }),
+        el('div', { class: 'tnt-modal-sub', text: sub }),
+      ]),
+      el('button', { class: 'tnt-x', text: '\u00d7', 'aria-label': 'Close',
+        onclick: closeStudentReport }),
+    ]);
+    card.appendChild(head);
+
+    const chartHost = el('div', { class: 'tnt-chart-host' });
+    chartHost.innerHTML = svg;  // markup we just built ourselves, not page content
+    card.appendChild(chartHost);
+
+    const tbl = el('table', { class: 'tnt-table' });
+    const thead = el('thead');
+    const hr = el('tr');
+    REPORT_COLS.forEach((h) => hr.appendChild(el('th', { text: h })));
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    const tb = el('tbody');
+    reportRows(recs).forEach((row, i) => {
+      const tr = el('tr');
+      row.forEach((v, c) => {
+        const td = el('td', { text: v == null ? '' : String(v) });
+        if (c === 6 && Number(v) < 0) td.className = 'tnt-neg';
+        if (c === 1) td.className = 'tnt-strong';
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+    tbl.appendChild(tb);
+    card.appendChild(el('div', { class: 'tnt-modal-scroll' }, [tbl]));
+    card.appendChild(el('div', { class: 'tnt-note',
+      text: 'Did is the true number of topics completed that month. Makeup is the ' +
+            'part that paid off an earlier deficit, Counted is what applied to the ' +
+            'month itself, and Balance is what carries forward.' }));
+
+    const fileBase = `aleks-${who.replace(/\W+/g, '-')}-${new Date().toISOString().slice(0, 10)}`;
+    card.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('button', { class: 'tnt-btn', text: 'Download SVG',
+        onclick: () => {
+          if (!deliverBytes(bytesOf('<?xml version="1.0" encoding="UTF-8"?>\n' + svg),
+            fileBase + '.svg', 'image/svg+xml')) showCsvBox(svg, fileBase + '.svg', false);
+        } }),
+      el('button', { class: 'tnt-btn sec', text: 'CSV',
+        onclick: () => deliverCsv(matrixToCsv([['Student', 'Class'].concat(REPORT_COLS)]
+          .concat(reportRows(recs).map((row) => [who, where].concat(row)))),
+        fileBase + '.csv') }),
+      el('button', { class: 'tnt-btn sec', text: 'Close', onclick: closeStudentReport }),
+    ]));
+
+    const overlay = el('div', { class: 'tnt-modal', id: 'aleks-tnt-modal',
+      onclick: (e) => { if (e.target === overlay) closeStudentReport(); } }, [card]);
+    document.body.appendChild(overlay);
+    document.addEventListener('keydown', reportKeydown, true);
+    const x = card.querySelector('.tnt-x');
+    if (x) x.focus();
   }
 
   // ===========================================================================
@@ -1496,6 +2059,51 @@
 #aleks-tnt-panel .tnt-status{font-size:12px;margin:0 0 8px;padding:6px;border-radius:6px;
  background:var(--status)}
 #aleks-tnt-panel .tnt-note{font-size:11px;color:var(--muted);margin:4px 0}
+#aleks-tnt-panel .tnt-progress{margin:0 0 8px}
+#aleks-tnt-panel .tnt-progress-track{height:8px;background:var(--sunken);
+ border:1px solid var(--line-soft);border-radius:999px;overflow:hidden}
+#aleks-tnt-panel .tnt-progress-fill{height:100%;width:0;background:var(--accent);
+ border-radius:999px;transition:width .25s ease}
+#aleks-tnt-panel .tnt-progress-fill.tnt-ok-fill{background:var(--ok)}
+#aleks-tnt-panel .tnt-progress-fill.tnt-err-fill{background:var(--err)}
+#aleks-tnt-panel .tnt-progress-text{font-size:11px;color:var(--muted);margin-top:3px}
+#aleks-tnt-panel .tnt-chart-host{overflow:auto;max-width:100%;margin:6px 0;
+ border:1px solid var(--line-soft);border-radius:6px;background:var(--surface-chart,transparent)}
+#aleks-tnt-panel .tnt-chart-host svg{display:block}
+#aleks-tnt-panel .tnt-preview-table tr.tnt-clickable{cursor:pointer}
+#aleks-tnt-panel .tnt-preview-table tr.tnt-clickable:hover td{background:var(--sunken)}
+.tnt-modal{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.45);
+ display:flex;align-items:center;justify-content:center;padding:20px;
+ font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+.tnt-modal .tnt-modal-card{background:var(--bg);color:var(--fg);border:1px solid var(--line);
+ border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,.35);max-width:min(860px,96vw);
+ max-height:92vh;overflow:auto;padding:14px 16px}
+.tnt-modal .tnt-modal-head{display:flex;align-items:flex-start;gap:12px;
+ justify-content:space-between;margin-bottom:10px}
+.tnt-modal .tnt-modal-title{font-size:15px;font-weight:600}
+.tnt-modal .tnt-modal-sub{font-size:12px;color:var(--muted);margin-top:2px}
+.tnt-modal .tnt-x{background:none;border:0;color:var(--muted);font-size:22px;
+ line-height:1;cursor:pointer;padding:0 4px}
+.tnt-modal .tnt-x:hover{color:var(--fg)}
+.tnt-modal .tnt-chart-host{overflow:auto;border:1px solid var(--line-soft);
+ border-radius:6px;margin:8px 0}
+.tnt-modal .tnt-chart-host svg{display:block}
+.tnt-modal .tnt-modal-scroll{overflow:auto;max-height:40vh;border:1px solid var(--line-soft);
+ border-radius:6px;margin:8px 0}
+.tnt-modal table.tnt-table{border-collapse:collapse;width:100%;font-size:12px}
+.tnt-modal table.tnt-table th,.tnt-modal table.tnt-table td{padding:5px 9px;
+ border-bottom:1px solid var(--line-soft);text-align:right;white-space:nowrap}
+.tnt-modal table.tnt-table th:first-child,.tnt-modal table.tnt-table td:first-child{
+ text-align:left;position:sticky;left:0;background:var(--bg)}
+.tnt-modal table.tnt-table thead th{position:sticky;top:0;background:var(--sunken);
+ color:var(--muted);font-weight:600}
+.tnt-modal td.tnt-neg{color:var(--err);font-weight:600}
+.tnt-modal td.tnt-strong{font-weight:600}
+.tnt-modal .tnt-note{font-size:11px;color:var(--muted);margin:6px 0}
+.tnt-modal .tnt-export-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.tnt-modal .tnt-btn{font:inherit;font-size:12px;padding:5px 10px;border-radius:6px;
+ border:1px solid var(--accent);background:var(--accent);color:#fff;cursor:pointer}
+.tnt-modal .tnt-btn.sec{background:transparent;color:var(--fg);border-color:var(--line)}
 #aleks-tnt-panel .tnt-chk{display:flex;align-items:center;gap:6px}
 #aleks-tnt-panel .tnt-chk input{width:auto}
 #aleks-tnt-panel #aleks-tnt-csvbox textarea{font:11px ui-monospace,Menlo,monospace}
@@ -1688,6 +2296,12 @@
     const body = el('div', { class: 'tnt-body' });
     panel.appendChild(body);
     body.appendChild(el('div', { class: 'tnt-status', id: 'aleks-tnt-status' }));
+    body.appendChild(el('div', { class: 'tnt-progress', id: 'aleks-tnt-progress' }, [
+      el('div', { class: 'tnt-progress-track' }, [
+        el('div', { class: 'tnt-progress-fill', id: 'aleks-tnt-progress-fill' }),
+      ]),
+      el('div', { class: 'tnt-progress-text', id: 'aleks-tnt-progress-text' }),
+    ]));
 
     // --- class ----------------------------------------------------------------
     const fsC = section('class', 'Class', false);
@@ -1823,27 +2437,17 @@
     renderRangeNote();
     body.appendChild(fsM);
 
-    // --- run ------------------------------------------------------------------
-    const fsR = section('run', 'Run', false);
-    fsR.appendChild(el('label', { text: 'Pace' }, [
-      select([['slow', 'Slow (gentlest)'], ['normal', 'Normal'], ['fast', 'Fast']], p.speed,
-        (e) => setPrefs({ speed: e.target.value })),
-    ]));
-    fsR.appendChild(el('label', { text: 'Months per query' }, [
-      select([[1, '1'], [2, '2'], [3, '3'], [4, '4']], p.batchMonths, (e) => {
-        setPrefs({ batchMonths: Number(e.target.value) }); renderStatus();
-      }),
-    ]));
-    fsR.appendChild(el('div', { class: 'tnt-note',
-      text: 'ALEKS caps a range at 20 weeks, so at most 4 months fit in one query.' }));
-    fsR.appendChild(el('button', { class: 'tnt-btn', id: 'tnt-start',
-      text: 'Scrape this class', onclick: startRun }));
-    fsR.appendChild(el('button', { class: 'tnt-btn warn', id: 'tnt-stop',
-      text: 'Stop', onclick: stopRun }));
-    fsR.appendChild(el('div', { class: 'tnt-note',
-      text: 'For another class: switch class in ALEKS, then press Scrape again. ' +
-            'Results accumulate per class code.' }));
-    body.appendChild(fsR);
+    // Export scope, declared ahead of the sections that use it: it governs the
+    // student report and every export action alike.
+    const stamp = () => new Date().toISOString().slice(0, 10);
+    const scopeIsClass = () => prefs().exportScope === 'class';
+    const scopeRows = () => rowsForScope(scopeIsClass());
+    const scopeLabel = () => (scopeIsClass()
+      ? (displayName(detectClassCode(), detectClassName()) || classId())
+      : 'All classes');
+    const baseName = () => (scopeIsClass()
+      ? `aleks-time-topics-${String(classId()).replace(/\W+/g, '-')}-${stamp()}`
+      : `aleks-time-topics-all-${stamp()}`);
 
     // --- gradebook ------------------------------------------------------------
     const fsQ = section('gradebook', 'Gradebook', false);
@@ -1899,72 +2503,150 @@
     refreshMpNote();
     body.appendChild(fsQ);
 
+    // --- run ------------------------------------------------------------------
+    const fsR = section('run', 'Run', false);
+    fsR.appendChild(el('label', { text: 'Pace' }, [
+      select([['slow', 'Slow (gentlest)'], ['normal', 'Normal'], ['fast', 'Fast']], p.speed,
+        (e) => setPrefs({ speed: e.target.value })),
+    ]));
+    fsR.appendChild(el('label', { text: 'Months per query' }, [
+      select([[1, '1'], [2, '2'], [3, '3'], [4, '4']], p.batchMonths, (e) => {
+        setPrefs({ batchMonths: Number(e.target.value) }); renderStatus();
+      }),
+    ]));
+    fsR.appendChild(el('div', { class: 'tnt-note',
+      text: 'ALEKS caps a range at 20 weeks, so at most 4 months fit in one query.' }));
+    fsR.appendChild(el('button', { class: 'tnt-btn', id: 'tnt-start',
+      text: 'Scrape this class', onclick: startRun }));
+    fsR.appendChild(el('button', { class: 'tnt-btn warn', id: 'tnt-stop',
+      text: 'Stop', onclick: stopRun }));
+    fsR.appendChild(el('div', { class: 'tnt-note',
+      text: 'For another class: switch class in ALEKS, then press Scrape again. ' +
+            'Results accumulate per class code.' }));
+    body.appendChild(fsR);
+
+    // --- student report -------------------------------------------------------
+    const fsV = section('report', 'Student report', false);
+    const studentSel = el('select', { id: 'tnt-chart-student' });
+
+    const fillStudents = () => {
+      const by = ledgerByStudent(scopeRows());
+      const keys = Array.from(by.keys()).sort();
+      const prev = studentSel.value;
+      studentSel.textContent = '';
+      if (!keys.length) {
+        studentSel.appendChild(el('option', { value: '', text: 'Nothing scraped yet' }));
+        return by;
+      }
+      for (const k of keys) {
+        const r0 = by.get(k)[0];
+        studentSel.appendChild(el('option', { value: k,
+          text: `${r0.student} \u00b7 ${displayName(r0.classCode, r0.className) || r0.classCode}` }));
+      }
+      if (keys.indexOf(prev) >= 0) studentSel.value = prev;
+      return by;
+    };
+
+    // Picking a student opens the report straight away; no second click.
+    studentSel.onchange = () => { if (studentSel.value) showStudentReport(studentSel.value); };
+    fsV.appendChild(el('label', { text: 'Student' }, [studentSel]));
+    fsV.appendChild(el('div', { class: 'tnt-note',
+      text: 'Opens the chart and the month-by-month figures \u2014 true topics done, ' +
+            'what was makeup, and the running balance. Clicking a student in the ' +
+            'export preview opens the same report.' }));
+    fsV.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('button', { class: 'tnt-btn', text: 'Open report',
+        onclick: () => {
+          fillStudents();
+          if (studentSel.value) showStudentReport(studentSel.value);
+          else log('Scrape some months first.', 'warn');
+        } }),
+      el('button', { class: 'tnt-btn sec', text: 'Refresh list', onclick: fillStudents }),
+    ]));
+    body.appendChild(fsV);
+    fillStudents();
+
     // --- export ---------------------------------------------------------------
+    // One scope, one set of actions. The pivot used to be a separate row with
+    // its own download that always ran over ALL classes regardless of the row
+    // clicked above it -- which made the pivot and the per-class file disagree.
+    // Scope now governs every view and every download here.
     const fsE = section('export', 'Export', false, { id: 'aleks-tnt-export' });
     fsE.appendChild(el('div', { id: 'tnt-data-note', class: 'tnt-note' }));
 
-    // Each dataset gets a Preview and a Download, sharing one matrix builder so
-    // what you see is exactly what the file will contain.
-    const stamp = () => new Date().toISOString().slice(0, 10);
-    const datasets = [
-      { label: 'All classes',
-        rows: () => rowsForScope(false),
-        file: () => `aleks-time-topics-all-${stamp()}.csv` },
-      { label: 'This class',
-        rows: () => rowsForScope(true),
-        file: () => `aleks-time-topics-${String(classId()).replace(/\W+/g, '-')}-${stamp()}.csv` },
-    ];
-    for (const ds of datasets) {
-      fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
-        el('span', { class: 'tnt-export-label', text: ds.label }),
-        el('button', { class: 'tnt-btn sec', text: 'Preview',
-          onclick: () => {
-            const r = ds.rows();
-            showPreview(combinedMatrix(r), ds.label, r);
-          } }),
-        el('button', { class: 'tnt-btn', text: 'Download',
-          onclick: () => {
-            const r = ds.rows();
-            const m = combinedMatrix(r);
-            if (!m || m.length < 2) { log('Nothing to export yet.', 'warn'); return; }
-            deliverCsv(matrixToCsv(m), ds.file());
-          } }),
-      ]));
-    }
-    fsE.appendChild(el('div', { class: 'tnt-note',
-      text: 'Each export carries everything: the per-period rows plus the monthly ' +
-            'ledger and marking-period figures for the month and period each row ' +
-            'falls in. The pivot below is an extra view of the same data.' }));
 
-    fsE.appendChild(el('div', { class: 'tnt-row' }, [
+    const pivotRow = el('div', { class: 'tnt-row', id: 'tnt-pivot-opts' }, [
       el('label', { text: 'Pivot by' }, [
         select(GRANS.map((g) => [g, g]), p.pivotGran,
-          (e) => setPrefs({ pivotGran: e.target.value })),
+          (e) => { setPrefs({ pivotGran: e.target.value }); }),
       ]),
       el('label', { text: 'Value' }, [
         select([['learned', 'Topics learned'], ['attempted', 'Topics attempted'],
-          ['minutes', 'Minutes']], p.pivotMetric,
-        (e) => setPrefs({ pivotMetric: e.target.value })),
+          ['combined', 'Learned / attempted'], ['minutes', 'Minutes']], p.pivotMetric,
+        (e) => { setPrefs({ pivotMetric: e.target.value }); }),
+      ]),
+    ]);
+
+    const syncView = () => {
+      pivotRow.style.display = prefs().exportView === 'pivot' ? '' : 'none';
+    };
+
+    /** The matrix for whatever view is selected, over the selected scope. */
+    const viewMatrix = () => {
+      const q = prefs();
+      const rows = scopeRows();
+      if (!rows.length) return { m: null, title: scopeLabel(), rows };
+      if (q.exportView === 'monthly') {
+        const led = ledgerRecords(rows, Number(q.monthlyQuota) || 0, q.carrySurplus);
+        return { m: monthlyMatrix(led), title: `${scopeLabel()} \u00b7 monthly + balance`, rows };
+      }
+      if (q.exportView === 'pivot') {
+        return { m: pivotMatrix(rows, q.pivotGran, q.pivotMetric),
+          title: `${scopeLabel()} \u00b7 pivot \u00b7 ${q.pivotGran} \u00b7 ${q.pivotMetric}`, rows };
+      }
+      return { m: combinedMatrix(rows), title: `${scopeLabel()} \u00b7 every record`, rows };
+    };
+
+    fsE.appendChild(el('div', { class: 'tnt-row' }, [
+      el('label', { text: 'Scope' }, [
+        select([['all', 'All classes'], ['class', 'This class only']], p.exportScope,
+          (e) => { setPrefs({ exportScope: e.target.value }); renderStatus(); }),
+      ]),
+      el('label', { text: 'View' }, [
+        select([['rows', 'Every record'], ['monthly', 'Monthly + balance'],
+          ['pivot', 'Pivot']], p.exportView,
+        (e) => { setPrefs({ exportView: e.target.value }); syncView(); }),
       ]),
     ]));
-    const pivotOf = () => {
-      const q = prefs();
-      return { m: pivotMatrix(rowsForScope(false), q.pivotGran, q.pivotMetric), q };
-    };
+    fsE.appendChild(pivotRow);
+
     fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
-      el('span', { class: 'tnt-export-label', text: 'Pivot' }),
       el('button', { class: 'tnt-btn sec', text: 'Preview',
         onclick: () => {
-          const { m, q } = pivotOf();
-          showPreview(m, `Pivot · ${q.pivotGran} · ${q.pivotMetric}`, rowsForScope(false));
+          const v = viewMatrix();
+          if (!v.m) { log('Nothing scraped for this scope yet.', 'warn'); return; }
+          showPreview(v.m, v.title, v.rows);
         } }),
-      el('button', { class: 'tnt-btn', text: 'Download',
+      el('button', { class: 'tnt-btn', text: 'Download XLSX',
         onclick: () => {
-          const { m, q } = pivotOf();
-          if (!m) { log(`No ${q.pivotGran} rows stored yet.`, 'warn'); return; }
-          deliverCsv(matrixToCsv(m), `aleks-pivot-${q.pivotGran}-${q.pivotMetric}.csv`);
+          const rows = scopeRows();
+          if (!rows.length) { log('Nothing scraped for this scope yet.', 'warn'); return; }
+          deliverBytes(buildXlsx(buildWorkbook(rows)), baseName() + '.xlsx',
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        } }),
+      el('button', { class: 'tnt-btn sec', text: 'CSV of this view',
+        onclick: () => {
+          const v = viewMatrix();
+          if (!v.m) { log('Nothing scraped for this scope yet.', 'warn'); return; }
+          deliverCsv(matrixToCsv(v.m), `${baseName()}-${prefs().exportView}.csv`);
         } }),
     ]));
+
+    fsE.appendChild(el('div', { class: 'tnt-note',
+      text: 'The XLSX is the whole picture for the chosen scope: Rows, Monthly ' +
+            '(true figures beside the running balance), one pivot tab per ' +
+            'granularity scraped, Marking periods and Info. Preview and CSV ' +
+            'give you the single view selected above, same scope.' }));
 
     fsE.appendChild(el('div', { id: 'aleks-tnt-preview' }));
     fsE.appendChild(el('button', { class: 'tnt-btn warn', text: 'Clear data',
@@ -1978,6 +2660,7 @@
         }
       } }));
     body.appendChild(fsE);
+    syncView();
 
     // --- display --------------------------------------------------------------
     const fsD = section('display', 'Display', false);
@@ -2067,6 +2750,7 @@
       `Class: ${displayName(code, detectClassName()) || '?'}` +
       `${code ? ' · ' + code : ' · no code found'}.`;
 
+    renderProgress();
     const note = document.getElementById('tnt-data-note');
     if (note) {
       const byGran = GRANS.map((g) => {
@@ -2079,6 +2763,48 @@
     const stop = document.getElementById('tnt-stop');
     if (start) start.disabled = !!st.active;
     if (stop) stop.disabled = !st.active;
+  }
+
+  /**
+   * Progress bar. Jobs are the unit, since each is one table load; the estimate
+   * is the mean time per finished job, which settles after the first couple.
+   */
+  function renderProgress() {
+    const wrap = document.getElementById('aleks-tnt-progress');
+    const fill = document.getElementById('aleks-tnt-progress-fill');
+    const text = document.getElementById('aleks-tnt-progress-text');
+    if (!wrap || !fill || !text) return;
+    const st = getState();
+    const total = (st.jobs || []).length;
+    if (!total || (!st.active && !st.done && !st.error)) {
+      wrap.style.display = 'none';
+      return;
+    }
+    wrap.style.display = '';
+    const done = Math.min(st.jobIndex || 0, total);
+    const pct = Math.round((done / total) * 100);
+    fill.style.width = pct + '%';
+    fill.className = 'tnt-progress-fill' +
+      (st.error ? ' tnt-err-fill' : (!st.active && done >= total) ? ' tnt-ok-fill' : '');
+    wrap.setAttribute('role', 'progressbar');
+    wrap.setAttribute('aria-valuemin', '0');
+    wrap.setAttribute('aria-valuemax', String(total));
+    wrap.setAttribute('aria-valuenow', String(done));
+
+    const bits = [`${done} of ${total} done`, `${pct}%`];
+    if (st.active) {
+      bits.push(`${total - done} left`);
+      if (st.startedAt && done > 0) {
+        const per = (Date.now() - st.startedAt) / done;
+        const left = Math.round((per * (total - done)) / 1000);
+        bits.push(left >= 90 ? `~${Math.round(left / 60)} min remaining`
+          : `~${left}s remaining`);
+      }
+      const cur = (st.jobs || [])[done];
+      if (cur) bits.push(`now: ${cur.gran}`);
+    } else if (st.error) bits.push('stopped');
+    else if (done >= total) bits.push('complete');
+    text.textContent = bits.join(' \u00b7 ');
   }
 
   // ===========================================================================
