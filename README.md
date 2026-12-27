@@ -114,6 +114,20 @@ Press **Scrape this class**. The script will:
 
 The log pane reports each step. **Stop** halts after the current step.
 
+### Naming classes
+
+Every class in the breadcrumb can be named from the one page. Press **Find classes**
+once and each row becomes editable: type a name on it, press Enter or click away, and
+it is stored against that class code.
+
+You do not have to open a class to rename it, and you do not have to re-detect
+afterwards. The name appears immediately in the list, in the Class section, in exported
+file names, and in an open student report. Leave a row blank to fall back to whatever
+ALEKS calls it.
+
+The list itself is remembered, so it is still there — with your names on it — after a
+reload. Press **Find classes** again only when your roster of classes actually changes.
+
 ### 6. Other classes
 
 Several sections share the name "Algebra 1B", and the page URL is identical for all of

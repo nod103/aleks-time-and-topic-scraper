@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.8.1
+// @version      2.9.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       NOD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -263,6 +263,30 @@
     return cands.length ? cands[0].textContent.trim() : '';
   }
 
+  // ===========================================================================
+  // Redraw
+  // ---------------------------------------------------------------------------
+  // Anything that changes an alias or the stored rows calls refreshUi(). It does
+  // not need to know what is currently on screen: buildPanel registers its own
+  // renderers here, and the student report redraws itself if it is open. Before
+  // this existed, renaming a class updated the field you typed in and nothing
+  // else, so the list below it kept the old name until you re-detected.
+  // ===========================================================================
+  const UI_HOOKS = [];
+  const onUiRefresh = (fn) => { UI_HOOKS.push(fn); };
+
+  /** The key of the student whose report is open, or null. */
+  let reportOpenKey = null;
+
+  function refreshUi() {
+    for (const fn of UI_HOOKS) {
+      // One renderer belonging to a panel that has since been rebuilt must not
+      // stop the rest from redrawing.
+      try { fn(); } catch (e) { /* ignore */ }
+    }
+    if (reportOpenKey) showStudentReport(reportOpenKey);
+  }
+
   const classId = () => detectClassCode() || detectClassName() || '(unknown class)';
 
   const aliasFor = (code) => (prefs().aliases || {})[code] || '';
@@ -272,6 +296,7 @@
     const next = Object.assign({}, prefs().aliases || {});
     if (label) next[code] = label; else delete next[code];
     setPrefs({ aliases: next });
+    refreshUi();
   }
 
   /**
@@ -770,6 +795,7 @@
       else { idx.set(k, rows.length); rows.push(r); }
     }
     store.set(KEY_DATA, rows);
+    refreshUi();
     return rows.length;
   }
 
@@ -1923,7 +1949,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.8.1'],
+      ['Scraper version', '2.9.0'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -2222,6 +2248,7 @@
     // student to the next cannot stack duplicates.
     document.removeEventListener('keydown', reportKeydown, true);
     reportNav = { prev: null, next: null };
+    reportOpenKey = null;
   }
 
   // Set by showStudentReport so the arrow keys and the header buttons agree.
@@ -2291,10 +2318,14 @@
     const by = ledgerByStudent(rowsForScope(false));
     const recs = by.get(key);
     if (!recs || !recs.length) {
+      // Reached on a redraw after the rows for this student were cleared, as
+      // well as from a stale click. Either way the open report is now wrong.
+      if (reportOpenKey === key) closeStudentReport();
       log('No monthly figures for that student yet.', 'warn');
       return;
     }
     closeStudentReport();
+    reportOpenKey = key;
     const r0 = recs[0];
     const who = r0.student;
     const where = displayName(r0.classCode, r0.className) || r0.classCode;
@@ -2522,6 +2553,13 @@
 #aleks-tnt-panel .tnt-class-row:last-child{border-bottom:0}
 #aleks-tnt-panel .tnt-class-row:hover{background:var(--sunken)}
 #aleks-tnt-panel .tnt-class-name{font-size:12px;font-weight:600}
+#aleks-tnt-panel .tnt-class-name-in{flex:1 1 auto;min-width:0;font-size:12px;
+ font-weight:600;padding:2px 5px;border:1px solid transparent;border-radius:4px;
+ background:transparent;color:var(--fg)}
+#aleks-tnt-panel .tnt-class-name-in::placeholder{font-weight:400;color:var(--muted)}
+#aleks-tnt-panel .tnt-class-name-in:hover{border-color:var(--line)}
+#aleks-tnt-panel .tnt-class-name-in:focus{border-color:var(--accent);
+ background:var(--bg);outline:none}
 #aleks-tnt-panel .tnt-class-meta{font-size:11px;color:var(--muted);margin-left:auto;
  white-space:nowrap}
 #aleks-tnt-panel .tnt-preview-table tr.tnt-clickable{cursor:pointer}
@@ -2796,9 +2834,7 @@
     aliasIn.onchange = () => {
       const code = detectClassCode();
       if (!code) return;
-      setAlias(code, aliasIn.value.trim());
-      refreshClassFields();
-      renderStatus();
+      setAlias(code, aliasIn.value.trim());   // redraws the list and the report too
       log(aliasIn.value.trim()
         ? `${code} labelled \u201c${aliasIn.value.trim()}\u201d.`
         : `Alias cleared for ${code}.`);
@@ -3047,13 +3083,23 @@
     // Classes are read from the breadcrumb droplist. Several sections share the
     // name "Algebra 1B", so each is labelled with its code and student count.
     const classHost = el('div', { class: 'tnt-class-list', id: 'tnt-class-list' });
-    let foundClasses = [];
+    // Seeded from storage so the list, and the names on it, are there the moment
+    // the panel opens. Re-detecting is for picking up a class you have just been
+    // given, not for seeing a name you typed a second ago.
+    let foundClasses = (prefs().knownClasses || []).slice();
 
     const prettyCode = (key) => (key.length > 5
       ? `${key.slice(0, key.length - 5)}-${key.slice(-5)}`.toUpperCase()
       : key.toUpperCase());
 
     const renderClasses = () => {
+      // A redraw can land while a name is being typed -- during a scrape, say.
+      // Remember where the caret was and put it back, or the row would blank
+      // itself mid-word.
+      const act = document.activeElement;
+      const hadFocus = act && act.dataset && act.dataset.aliasFor
+        ? { code: act.dataset.aliasFor, at: act.selectionStart } : null;
+
       classHost.textContent = '';
       if (!foundClasses.length) {
         classHost.appendChild(el('div', { class: 'tnt-note',
@@ -3062,7 +3108,11 @@
       }
       const chosen = new Set(prefs().classKeys || []);
       for (const c of foundClasses) {
-        const cb = el('input', { type: 'checkbox', value: c.key });
+        const code = prettyCode(c.key);
+        const row = el('div', { class: 'tnt-class-row' });
+
+        const cb = el('input', { type: 'checkbox', value: c.key,
+          title: `Include ${code} in the next run` });
         cb.checked = chosen.has(c.key);
         cb.onchange = () => {
           const next = new Set(prefs().classKeys || []);
@@ -3070,14 +3120,36 @@
           setPrefs({ classKeys: Array.from(next) });
           renderStatus();
         };
-        const alias = aliasFor(prettyCode(c.key));
-        const label = el('label', { class: 'tnt-class-row' }, [cb]);
-        label.appendChild(el('span', { class: 'tnt-class-name',
-          text: alias || c.name || '(unnamed)' }));
-        label.appendChild(el('span', { class: 'tnt-class-meta',
-          text: `${prettyCode(c.key)}${c.students != null ? ` \u00b7 ${c.students} students` : ''}` +
+        row.appendChild(cb);
+
+        // Any class can be named from here. Opening each one in turn just to
+        // rename it was busywork: the breadcrumb already lists them all.
+        const nameIn = el('input', { type: 'text', class: 'tnt-class-name-in',
+          'data-alias-for': code, value: aliasFor(code),
+          placeholder: c.name || '(unnamed)',
+          title: `Name for ${code}. Blank uses what ALEKS calls it.` });
+        nameIn.onchange = () => {
+          const label = nameIn.value.trim();
+          setAlias(code, label);          // redraws everything, this row included
+          log(label ? `${code} labelled \u201c${label}\u201d.`
+                    : `Alias cleared for ${code}.`);
+        };
+        // Enter commits without leaving the field.
+        nameIn.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); nameIn.blur(); } };
+        row.appendChild(nameIn);
+
+        row.appendChild(el('span', { class: 'tnt-class-meta',
+          text: `${code}${c.students != null ? ` \u00b7 ${c.students} students` : ''}` +
             `${c.selected ? ' \u00b7 open now' : ''}` }));
-        classHost.appendChild(label);
+        classHost.appendChild(row);
+      }
+
+      if (hadFocus) {
+        const back = classHost.querySelector(`[data-alias-for="${hadFocus.code}"]`);
+        if (back) {
+          back.focus();
+          try { back.setSelectionRange(hadFocus.at, hadFocus.at); } catch (e) { /* ignore */ }
+        }
       }
     };
 
@@ -3086,6 +3158,9 @@
         log('Reading the class list\u2026');
         foundClasses = await listClasses();
         await closeClassList();
+        // Kept so the list, and your names for it, survive a page reload.
+        setPrefs({ knownClasses: foundClasses.map((c) => ({
+          key: c.key, name: c.name, students: c.students })) });
         if (!foundClasses.length) {
           log('No classes found in the breadcrumb dropdown.', 'warn');
         } else {
@@ -3307,6 +3382,11 @@
     body.appendChild(fsE);
     syncView();
     renderViewNote();
+
+    // From here on, setAlias() and a finished scrape redraw all of this.
+    onUiRefresh(refreshClassFields);
+    onUiRefresh(renderClasses);
+    onUiRefresh(renderStatus);
 
     // --- display --------------------------------------------------------------
     const fsD = section('display', 'Display', false);
