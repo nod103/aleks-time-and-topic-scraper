@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.7.2
+// @version      2.8.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -1878,7 +1878,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.7.2'],
+      ['Scraper version', '2.8.0'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -3148,6 +3148,23 @@
       ]),
     ]);
 
+    // What each view is FOR, so the choice is obvious without opening them all.
+    const VIEW_NOTES = {
+      summary: 'One line per student: totals, final balance, and a column per ' +
+        'month. The overview — start here.',
+      monthly: 'One line per student per month, with the working: makeup, what ' +
+        'counted, what is short, the balance. Use it to explain a number.',
+      pivot: 'Students down, periods across, for one granularity and one ' +
+        'measure. The only view that shows weeks or days.',
+      rows: 'The raw scrape: one line per student per period, times included, ' +
+        'nothing calculated. Use it for your own formulas.',
+    };
+
+    const renderViewNote = () => {
+      const n = document.getElementById('tnt-view-note');
+      if (n) n.textContent = VIEW_NOTES[prefs().exportView] || '';
+    };
+
     const syncView = () => {
       pivotRow.style.display = prefs().exportView === 'pivot' ? '' : 'none';
     };
@@ -3181,21 +3198,16 @@
         select([['all', 'All classes'], ['class', 'This class only']], p.exportScope,
           (e) => { setPrefs({ exportScope: e.target.value }); renderStatus(); }),
       ]),
-      el('label', { text: 'View' }, [
-        select([['summary', 'One row per student'], ['monthly', 'Monthly detail'],
-          ['pivot', 'Pivot'], ['rows', 'Every record']], p.exportView,
-        (e) => { setPrefs({ exportView: e.target.value }); syncView(); }),
-      ]),
     ]));
-    fsE.appendChild(pivotRow);
+    fsE.appendChild(el('div', { class: 'tnt-note',
+      text: 'Scope governs everything below.' }));
 
+    // The workbook and the single-view controls are separated on purpose. The
+    // View dropdown used to sit beside the XLSX button, which implied it
+    // changed what the workbook contained. It never did: the workbook always
+    // carries every view, one tab each.
+    fsE.appendChild(el('div', { class: 'tnt-sub', text: 'Everything, as a workbook' }));
     fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
-      el('button', { class: 'tnt-btn sec', text: 'Preview',
-        onclick: () => {
-          const v = viewMatrix();
-          if (!v.m) { log('Nothing scraped for this scope yet.', 'warn'); return; }
-          showPreview(v.m, v.title, v.rows);
-        } }),
       el('button', { class: 'tnt-btn', text: 'Download XLSX',
         onclick: () => {
           const rows = scopeRows();
@@ -3203,6 +3215,29 @@
           deliverBytes(buildXlsx(buildWorkbook(rows)),
             exportName(scopeTag(), 'Workbook', null, 'xlsx'),
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        } }),
+    ]));
+    fsE.appendChild(el('div', { class: 'tnt-note',
+      text: 'One tab each: Info, Summary by student, Monthly detail, a pivot per ' +
+            'granularity scraped, Marking periods, and Every record. The View ' +
+            'picker below does not change this \u2014 the workbook always has the lot.' }));
+
+    fsE.appendChild(el('div', { class: 'tnt-sub', text: 'One view at a time' }));
+    fsE.appendChild(el('div', { class: 'tnt-row' }, [
+      el('label', { text: 'View' }, [
+        select([['summary', 'One row per student'], ['monthly', 'Monthly detail'],
+          ['pivot', 'Pivot'], ['rows', 'Every record']], p.exportView,
+        (e) => { setPrefs({ exportView: e.target.value }); syncView(); renderViewNote(); }),
+      ]),
+    ]));
+    fsE.appendChild(pivotRow);
+    fsE.appendChild(el('div', { class: 'tnt-note', id: 'tnt-view-note' }));
+    fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('button', { class: 'tnt-btn sec', text: 'Preview',
+        onclick: () => {
+          const v = viewMatrix();
+          if (!v.m) { log('Nothing scraped for this scope yet.', 'warn'); return; }
+          showPreview(v.m, v.title, v.rows);
         } }),
       el('button', { class: 'tnt-btn sec', text: 'CSV of this view',
         onclick: () => {
@@ -3212,13 +3247,6 @@
             exportName(scopeTag(), v.item || prefs().exportView, null, 'csv'));
         } }),
     ]));
-
-    fsE.appendChild(el('div', { class: 'tnt-note',
-      text: 'The XLSX opens on Info, then Summary by student (one row each, with ' +
-            'a column per month), Monthly detail, a pivot tab per granularity ' +
-            'scraped, Marking periods, and Every record last. Preview and CSV ' +
-            'give the single view selected above, same scope. Files are named ' +
-            'YYYY-MM-DD-Class-Item.' }));
 
     fsE.appendChild(el('div', { id: 'aleks-tnt-preview' }));
     fsE.appendChild(el('button', { class: 'tnt-btn warn', text: 'Clear data',
@@ -3233,6 +3261,7 @@
       } }));
     body.appendChild(fsE);
     syncView();
+    renderViewNote();
 
     // --- display --------------------------------------------------------------
     const fsD = section('display', 'Display', false);

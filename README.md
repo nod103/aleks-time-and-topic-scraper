@@ -217,15 +217,31 @@ is what still carries forward.
 
 ### 9. Export
 
-Everything sits under one **Scope**, so two files can never disagree:
+**Scope** sits at the top and governs everything below it — all classes, or just this
+one. Under it are two separate things:
 
-| Control | Effect |
-| --- | --- |
-| **Scope** | All classes, or this class only. Governs preview, CSV and XLSX alike. |
-| **View** | What Preview and the CSV show. |
-| **Pivot by / Value** | Only for the pivot view. Value can be topics learned, attempted, **learned / attempted** in one cell, or minutes. |
+**Everything, as a workbook.** `Download XLSX` writes every view, one tab each. The View
+picker does not change it; the workbook always has the lot.
 
-**Download XLSX** gives the whole picture for that scope. Tabs, in order:
+**One view at a time.** Pick a view, then `Preview` it in the panel or write it as a
+`CSV`. This is the only place the View picker matters.
+
+They are kept apart because having View sit beside the XLSX button implied it changed
+what the workbook contained. It never did.
+
+#### The four views, and what each is for
+
+| View | Shape | Use it to |
+| --- | --- | --- |
+| **One row per student** | 1 line each, a column per month | See where everyone stands. Start here. |
+| **Monthly detail** | 1 line per student per month | Explain a number — makeup, counted, short, balance. |
+| **Pivot** | Students down, periods across | See **weeks or days**. The only view that can. |
+| **Every record** | The raw scrape, nothing calculated | Run your own formulas. |
+
+They are not the same data in different arrangements. Only the first two carry the
+balance working; only the last two can show anything shorter than a month.
+
+#### Workbook tabs, in order
 
 | Tab | What's on it |
 | --- | --- |
