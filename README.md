@@ -63,10 +63,12 @@ It is the identity used for storage: two sections can share the name "Algebra 1B
 rows keyed by name alone would silently merge, and a typo in the code would do the same
 damage in reverse. **Re-detect** re-reads the page.
 
-Below it, set an **alias** — something like `Period 4` that is easier to recognise than
-`XLAXU-VD4FU`. Aliases are stored per class code and resolved **when you export**, so
-renaming a section also relabels rows you scraped earlier. Clear the field to fall back
-to the ALEKS name. The alias is what appears in the `ClassName` column.
+Below it is the **class list**: every class in the breadcrumb, each with its code,
+student count, a tick box, and an editable name. Everything about *which* classes and
+*what they are called* is in this one section — see [Naming classes](#naming-classes).
+
+The Run section below is only for starting and stopping, so renaming a class never
+means hunting through the section you press Scrape in.
 
 ### 2. Choose the breakdown
 
@@ -114,11 +116,18 @@ Press **Scrape this class**. The script will:
 
 The log pane reports each step. **Stop** halts after the current step.
 
+A scrape **adds to** what is already stored, and overwrites any period it reads again.
+That is what you want when you are adding a month, and wrong when you are redoing one.
+**Start fresh** empties the scraped rows and keeps every setting — quota, month rules,
+breakdown, export options, marking periods and your class names all survive. It asks
+first and tells you the row count. It does not start a run; press Scrape when ready.
+
 ### Naming classes
 
-Every class in the breadcrumb can be named from the one page. Press **Find classes**
-once and each row becomes editable: type a name on it, press Enter or click away, and
-it is stored against that class code.
+Every class in the breadcrumb can be named from the one page, in the **Class**
+section. Press **Find classes** once and each row becomes editable: type a name on it,
+press Enter or click away, and it is stored against that class code. The name is what
+appears in the `ClassName` column and in export file names.
 
 You do not have to open a class to rename it, and you do not have to re-detect
 afterwards. The name appears immediately in the list, in the Class section, in exported
@@ -134,8 +143,9 @@ Several sections share the name "Algebra 1B", and the page URL is identical for 
 them, because the active class lives in server-side session state. The **class code** is
 the only thing that tells them apart.
 
-Press **Find classes** in Run and the panel reads the breadcrumb's class list — each one
-with its code and student count. Tick the ones you want and press **Scrape selected**:
+Press **Find classes** in the **Class** section and the panel reads the breadcrumb's
+class list — each one with its code and student count. Tick the ones you want, then
+press **Scrape selected** in **Run**:
 the script switches class for you and waits for each to finish loading before reading
 the table. **Scrape this class** still does just the one that's open.
 
@@ -337,6 +347,12 @@ A bar under the status line fills as the run proceeds, showing how many queries 
 done, the percentage, how many are left and a time estimate from the average query so
 far. It turns green when the run completes and red if it stops.
 
+It is hidden when nothing is running. The job counters are saved so an interrupted run
+can resume after a reload, but a run that **finished** has nothing to resume — so on a
+fresh page its counters are retired, and the bar does not greet you with
+*"3 of 3 done"* before you have run anything. A run still in progress keeps its
+counters and its bar, which is how resume shows progress.
+
 ## Panel controls
 
 - **Drag** the header to move the panel; the position is remembered across reloads.
@@ -345,6 +361,8 @@ far. It turns green when the run completes and red if it stops.
 - Each **section heading** is a toggle. **Breakdown** and **Months** open by default;
   **Class**, **Run**, **Gradebook**, **Export**, **Display** and **Log** start closed.
   Every section remembers its own state.
+- **Class** holds the class list, naming and detection. **Run** holds only Pace,
+  Months per query, Scrape, Stop and Start fresh.
 - **◐ / ☀ / ☾** cycles the theme: Auto (follows your system), Light, Dark. The same
   choice is in the **Display** section. It is remembered across reloads.
 - Click anywhere on the header to collapse; a genuine drag does not trigger that.
@@ -425,7 +443,8 @@ Dec 31 → Feb 28, and a leap-year Feb 29 depends on the year).
   export yourself.
 - The script makes no network requests of its own; the only one is the browser's own
   update check against the script URL.
-- **Clear data** before handing the device to anyone else.
+- **Start fresh** (in Run) before handing the device to anyone else — it deletes
+  every scraped row and keeps only your settings.
 
 ### This repo holds the script only
 
@@ -434,3 +453,23 @@ could take — `.csv`, `.tsv`, `.xlsx`, `.ods`, `.numbers`, saved `.html` report
 screenshots (`.png`, `.jpg`, `.pdf`), and `.json` storage dumps — along with
 `scratch/`, `data/` and `exports/`. A stray `git add -A` cannot sweep a report into a
 commit. Only the userscript and these docs are tracked.
+
+---
+
+## Development
+
+```
+node --check aleks-time-and-topic-scraper.user.js
+node tools/smoke-panel.js aleks-time-and-topic-scraper.user.js
+```
+
+`node --check` only parses. An undefined reference is perfectly valid syntax, which is
+how a `monthRules is not defined` once reached a release and crashed the panel on every
+page load. `tools/smoke-panel.js` runs the real script against a stub DOM so the
+top-level paths actually execute, then asserts where each control ended up — that the
+class list is in **Class** and not **Run**, that **Start fresh** is in **Run**, and that
+the progress bar is hidden when nothing is running.
+
+It holds no student data and talks to nothing. `SEED_FINISHED=1` puts a finished run in
+storage (the bar must stay hidden); `SEED_ACTIVE=1` makes it an active one (the bar must
+show, because that run resumes).

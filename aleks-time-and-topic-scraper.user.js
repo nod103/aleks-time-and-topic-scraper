@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.9.0
+// @version      2.10.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       NOD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -1949,7 +1949,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.9.0'],
+      ['Scraper version', '2.10.0'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -2808,50 +2808,144 @@
     ]));
 
     // --- class ----------------------------------------------------------------
+    // Everything about WHICH classes and what they are called lives here. The Run
+    // section below is only for starting and stopping, so a rename never means
+    // hunting through the section you press Scrape in.
     const fsC = section('class', 'Class', false);
     const codeIn = el('input', { type: 'text', id: 'aleks-tnt-code', readonly: 'readonly',
       tabindex: '-1', placeholder: 'not detected' });
-    const aliasIn = el('input', { type: 'text', id: 'aleks-tnt-alias' });
 
     const refreshClassFields = () => {
       const code = detectClassCode();
-      const real = detectClassName();
       codeIn.value = code || '';
-      aliasIn.value = aliasFor(code);
-      aliasIn.placeholder = real || 'e.g. Period 4';
-      aliasIn.disabled = !code;
       const note = document.getElementById('tnt-alias-note');
       if (note) {
+        const real = detectClassName();
         note.textContent = code
-          ? (aliasFor(code)
-            ? `Exports will show \u201c${aliasFor(code)}\u201d for ${code}` +
-              (real ? ` (ALEKS calls it \u201c${real}\u201d).` : '.')
-            : `No alias set \u2014 exports will show \u201c${real || code}\u201d.`)
-          : 'No class code found on this page, so an alias cannot be stored.';
+          ? `Open now: ${displayName(code, real) || code}` +
+            (aliasFor(code) && real ? ` (ALEKS calls it \u201c${real}\u201d).` : '.')
+          : 'No class code found on this page, so this class cannot be named yet.';
       }
     };
 
-    aliasIn.onchange = () => {
-      const code = detectClassCode();
-      if (!code) return;
-      setAlias(code, aliasIn.value.trim());   // redraws the list and the report too
-      log(aliasIn.value.trim()
-        ? `${code} labelled \u201c${aliasIn.value.trim()}\u201d.`
-        : `Alias cleared for ${code}.`);
-    };
-
     fsC.appendChild(el('label', { text: 'Class code (detected)' }, [codeIn]));
-    fsC.appendChild(el('div', { class: 'tnt-note',
-      text: 'Read-only. This is the storage key \u2014 two sections can share a name, ' +
-            'so a typo here would merge their data.' }));
-    fsC.appendChild(el('label', { text: 'Alias' }, [aliasIn]));
     fsC.appendChild(el('div', { class: 'tnt-note', id: 'tnt-alias-note' }));
     fsC.appendChild(el('div', { class: 'tnt-note',
-      text: 'Stored per class code and applied when you export, so renaming also ' +
-            'relabels rows you scraped earlier. Clear it to fall back to the ' +
-            'ALEKS name.' }));
+      text: 'Read-only. The code is the storage key \u2014 two sections can share a ' +
+            'name, so a typo here would merge their data.' }));
     fsC.appendChild(el('button', { class: 'tnt-btn sec', text: 'Re-detect',
       onclick: () => { refreshClassFields(); renderStatus(); } }));
+
+    // Classes are read from the breadcrumb droplist. Several sections share the
+    // name "Algebra 1B", so each is labelled with its code and student count.
+    const classHost = el('div', { class: 'tnt-class-list', id: 'tnt-class-list' });
+    // Seeded from storage so the list, and the names on it, are there the moment
+    // the panel opens. Re-detecting is for picking up a class you have just been
+    // given, not for seeing a name you typed a second ago.
+    let foundClasses = (prefs().knownClasses || []).slice();
+
+    const prettyCode = (key) => (key.length > 5
+      ? `${key.slice(0, key.length - 5)}-${key.slice(-5)}`.toUpperCase()
+      : key.toUpperCase());
+
+    const renderClasses = () => {
+      // A redraw can land while a name is being typed -- during a scrape, say.
+      // Remember where the caret was and put it back, or the row would blank
+      // itself mid-word.
+      const act = document.activeElement;
+      const hadFocus = act && act.dataset && act.dataset.aliasFor
+        ? { code: act.dataset.aliasFor, at: act.selectionStart } : null;
+
+      classHost.textContent = '';
+      if (!foundClasses.length) {
+        classHost.appendChild(el('div', { class: 'tnt-note',
+          text: 'Press Find classes to read the list from the breadcrumb.' }));
+        return;
+      }
+      const chosen = new Set(prefs().classKeys || []);
+      for (const c of foundClasses) {
+        const code = prettyCode(c.key);
+        const row = el('div', { class: 'tnt-class-row' });
+
+        const cb = el('input', { type: 'checkbox', value: c.key,
+          title: `Include ${code} in the next run` });
+        cb.checked = chosen.has(c.key);
+        cb.onchange = () => {
+          const next = new Set(prefs().classKeys || []);
+          if (cb.checked) next.add(c.key); else next.delete(c.key);
+          setPrefs({ classKeys: Array.from(next) });
+          renderStatus();
+        };
+        row.appendChild(cb);
+
+        // Any class can be named from here. Opening each one in turn just to
+        // rename it was busywork: the breadcrumb already lists them all.
+        const nameIn = el('input', { type: 'text', class: 'tnt-class-name-in',
+          'data-alias-for': code, value: aliasFor(code),
+          placeholder: c.name || '(unnamed)',
+          title: `Name for ${code}. Blank uses what ALEKS calls it.` });
+        nameIn.onchange = () => {
+          const label = nameIn.value.trim();
+          setAlias(code, label);          // redraws everything, this row included
+          log(label ? `${code} labelled \u201c${label}\u201d.`
+                    : `Alias cleared for ${code}.`);
+        };
+        // Enter commits without leaving the field.
+        nameIn.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); nameIn.blur(); } };
+        row.appendChild(nameIn);
+
+        row.appendChild(el('span', { class: 'tnt-class-meta',
+          text: `${code}${c.students != null ? ` \u00b7 ${c.students} students` : ''}` +
+            `${c.selected ? ' \u00b7 open now' : ''}` }));
+        classHost.appendChild(row);
+      }
+
+      if (hadFocus) {
+        const back = classHost.querySelector(`[data-alias-for="${hadFocus.code}"]`);
+        if (back) {
+          back.focus();
+          try { back.setSelectionRange(hadFocus.at, hadFocus.at); } catch (e) { /* ignore */ }
+        }
+      }
+    };
+
+    const findClasses = async () => {
+      try {
+        log('Reading the class list\u2026');
+        foundClasses = await listClasses();
+        await closeClassList();
+        // Kept so the list, and your names for it, survive a page reload.
+        setPrefs({ knownClasses: foundClasses.map((c) => ({
+          key: c.key, name: c.name, students: c.students })) });
+        if (!foundClasses.length) {
+          log('No classes found in the breadcrumb dropdown.', 'warn');
+        } else {
+          log(`Found ${foundClasses.length} class${foundClasses.length === 1 ? '' : 'es'}.`, 'ok');
+        }
+        renderClasses();
+      } catch (e) {
+        log(`Could not read the class list: ${e.message}`, 'err');
+      }
+    };
+
+    fsC.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('button', { class: 'tnt-btn sec', text: 'Find classes', onclick: findClasses }),
+      el('button', { class: 'tnt-btn sec', text: 'Select all',
+        onclick: () => {
+          setPrefs({ classKeys: foundClasses.map((c) => c.key) });
+          renderClasses(); renderStatus();
+        } }),
+      el('button', { class: 'tnt-btn sec', text: 'Select none',
+        onclick: () => { setPrefs({ classKeys: [] }); renderClasses(); renderStatus(); } }),
+    ]));
+    fsC.appendChild(classHost);
+    renderClasses();
+    fsC.appendChild(el('div', { class: 'tnt-note',
+      text: 'Type a name on any row to label that class \u2014 you do not have to open ' +
+            'it first. Names are stored per class code and applied when you export, ' +
+            'so renaming also relabels rows you scraped earlier. Clear a name to ' +
+            'fall back to what ALEKS calls it. Tick the classes you want Scrape ' +
+            'selected to walk through.' }));
     body.appendChild(fsC);
 
     // --- breakdown ------------------------------------------------------------
@@ -3080,110 +3174,6 @@
     fsR.appendChild(el('div', { class: 'tnt-note',
       text: 'ALEKS caps a range at 20 weeks, so at most 4 months fit in one query.' }));
 
-    // Classes are read from the breadcrumb droplist. Several sections share the
-    // name "Algebra 1B", so each is labelled with its code and student count.
-    const classHost = el('div', { class: 'tnt-class-list', id: 'tnt-class-list' });
-    // Seeded from storage so the list, and the names on it, are there the moment
-    // the panel opens. Re-detecting is for picking up a class you have just been
-    // given, not for seeing a name you typed a second ago.
-    let foundClasses = (prefs().knownClasses || []).slice();
-
-    const prettyCode = (key) => (key.length > 5
-      ? `${key.slice(0, key.length - 5)}-${key.slice(-5)}`.toUpperCase()
-      : key.toUpperCase());
-
-    const renderClasses = () => {
-      // A redraw can land while a name is being typed -- during a scrape, say.
-      // Remember where the caret was and put it back, or the row would blank
-      // itself mid-word.
-      const act = document.activeElement;
-      const hadFocus = act && act.dataset && act.dataset.aliasFor
-        ? { code: act.dataset.aliasFor, at: act.selectionStart } : null;
-
-      classHost.textContent = '';
-      if (!foundClasses.length) {
-        classHost.appendChild(el('div', { class: 'tnt-note',
-          text: 'Press Find classes to read the list from the breadcrumb.' }));
-        return;
-      }
-      const chosen = new Set(prefs().classKeys || []);
-      for (const c of foundClasses) {
-        const code = prettyCode(c.key);
-        const row = el('div', { class: 'tnt-class-row' });
-
-        const cb = el('input', { type: 'checkbox', value: c.key,
-          title: `Include ${code} in the next run` });
-        cb.checked = chosen.has(c.key);
-        cb.onchange = () => {
-          const next = new Set(prefs().classKeys || []);
-          if (cb.checked) next.add(c.key); else next.delete(c.key);
-          setPrefs({ classKeys: Array.from(next) });
-          renderStatus();
-        };
-        row.appendChild(cb);
-
-        // Any class can be named from here. Opening each one in turn just to
-        // rename it was busywork: the breadcrumb already lists them all.
-        const nameIn = el('input', { type: 'text', class: 'tnt-class-name-in',
-          'data-alias-for': code, value: aliasFor(code),
-          placeholder: c.name || '(unnamed)',
-          title: `Name for ${code}. Blank uses what ALEKS calls it.` });
-        nameIn.onchange = () => {
-          const label = nameIn.value.trim();
-          setAlias(code, label);          // redraws everything, this row included
-          log(label ? `${code} labelled \u201c${label}\u201d.`
-                    : `Alias cleared for ${code}.`);
-        };
-        // Enter commits without leaving the field.
-        nameIn.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); nameIn.blur(); } };
-        row.appendChild(nameIn);
-
-        row.appendChild(el('span', { class: 'tnt-class-meta',
-          text: `${code}${c.students != null ? ` \u00b7 ${c.students} students` : ''}` +
-            `${c.selected ? ' \u00b7 open now' : ''}` }));
-        classHost.appendChild(row);
-      }
-
-      if (hadFocus) {
-        const back = classHost.querySelector(`[data-alias-for="${hadFocus.code}"]`);
-        if (back) {
-          back.focus();
-          try { back.setSelectionRange(hadFocus.at, hadFocus.at); } catch (e) { /* ignore */ }
-        }
-      }
-    };
-
-    const findClasses = async () => {
-      try {
-        log('Reading the class list\u2026');
-        foundClasses = await listClasses();
-        await closeClassList();
-        // Kept so the list, and your names for it, survive a page reload.
-        setPrefs({ knownClasses: foundClasses.map((c) => ({
-          key: c.key, name: c.name, students: c.students })) });
-        if (!foundClasses.length) {
-          log('No classes found in the breadcrumb dropdown.', 'warn');
-        } else {
-          log(`Found ${foundClasses.length} class${foundClasses.length === 1 ? '' : 'es'}.`, 'ok');
-        }
-        renderClasses();
-      } catch (e) {
-        log(`Could not read the class list: ${e.message}`, 'err');
-      }
-    };
-
-    fsR.appendChild(el('div', { class: 'tnt-export-row' }, [
-      el('button', { class: 'tnt-btn sec', text: 'Find classes', onclick: findClasses }),
-      el('button', { class: 'tnt-btn sec', text: 'Select all',
-        onclick: () => {
-          setPrefs({ classKeys: foundClasses.map((c) => c.key) });
-          renderClasses(); renderStatus();
-        } }),
-      el('button', { class: 'tnt-btn sec', text: 'Select none',
-        onclick: () => { setPrefs({ classKeys: [] }); renderClasses(); renderStatus(); } }),
-    ]));
-    fsR.appendChild(classHost);
-    renderClasses();
 
     fsR.appendChild(el('div', { class: 'tnt-export-row' }, [
       el('button', { class: 'tnt-btn', id: 'tnt-start', text: 'Scrape this class',
@@ -3200,6 +3190,28 @@
         } }),
       el('button', { class: 'tnt-btn warn', id: 'tnt-stop', text: 'Stop', onclick: stopRun }),
     ]));
+    // A scrape merges into what is stored, which is right when you are adding a
+    // month and wrong when you are redoing one. This empties the rows and leaves
+    // every setting -- quota, months, breakdown, class names -- untouched.
+    fsR.appendChild(el('button', { class: 'tnt-btn warn', text: 'Start fresh',
+      onclick: () => {
+        const n = allRows().length;
+        if (!n) { log('Nothing stored, so there is nothing to clear.'); return; }
+        if (!window.confirm(
+          `Delete all ${n} stored row(s)?\n\nYour quota, months, breakdown, export ` +
+          'settings and class names are kept. Only the scraped data goes.')) return;
+        store.set(KEY_DATA, []);
+        setState({ active: false, done: false, error: null, jobs: [], jobIndex: 0 });
+        const prev = document.getElementById('aleks-tnt-preview');
+        if (prev) prev.textContent = '';
+        refreshUi();
+        renderStatus();
+        log(`Cleared ${n} row(s). Settings kept \u2014 ready for a clean run.`, 'warn');
+      } }));
+    fsR.appendChild(el('div', { class: 'tnt-note',
+      text: 'Scraping adds to what is already stored and overwrites a period it ' +
+            'reads again. Press Start fresh first if you want the run to be the ' +
+            'only data.' }));
     fsR.appendChild(el('div', { class: 'tnt-note',
       text: 'Scrape selected switches class for you through the breadcrumb and ' +
             'waits for each to load before reading the table. Leave the tab open ' +
@@ -3369,16 +3381,6 @@
     ]));
 
     fsE.appendChild(el('div', { id: 'aleks-tnt-preview' }));
-    fsE.appendChild(el('button', { class: 'tnt-btn warn', text: 'Clear data',
-      onclick: () => {
-        if (window.confirm('Delete every scraped row from storage?')) {
-          store.set(KEY_DATA, []);
-          const prev = document.getElementById('aleks-tnt-preview');
-          if (prev) prev.textContent = '';
-          renderStatus();
-          log('Stored data cleared.', 'warn');
-        }
-      } }));
     body.appendChild(fsE);
     syncView();
     renderViewNote();
@@ -3545,6 +3547,17 @@
     if (!await waitFor(() => $(SEL.table) || $(SEL.periodGroup), 60000, 500)) return;
     syncSchoolYear();
     const fresh = !document.getElementById('aleks-tnt-panel');
+    // The job counters are persisted so a run survives a reload. An ALREADY
+    // FINISHED run has nothing to resume, so on a fresh page its counters are
+    // only history -- and the progress bar was reading them, which is why it
+    // greeted you with "3 of 3 done" before you had run anything. Retire them.
+    // A run still marked active is left alone: bootstrap() resumes that.
+    if (fresh) {
+      const st0 = getState();
+      if (!st0.active && (st0.done || st0.error || (st0.jobs || []).length)) {
+        setState({ done: false, error: null, jobs: [], jobIndex: 0, startedAt: null });
+      }
+    }
     buildPanel();
     // init() runs on load and again from the history hooks; only announce the
     // panel the once it is actually built.
@@ -3561,11 +3574,9 @@
       }
       if (!panel) { init(); return; }
       panel.style.display = '';
-      const code = detectClassCode();
       const c = document.getElementById('aleks-tnt-code');
-      const a = document.getElementById('aleks-tnt-alias');
-      if (c) c.value = code || '';
-      if (a) { a.value = aliasFor(code); a.placeholder = detectClassName() || 'e.g. Period 4'; }
+      if (c) c.value = detectClassCode() || '';
+      refreshUi();
       renderStatus();
     }, 800);
   }
