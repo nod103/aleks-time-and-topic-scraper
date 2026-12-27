@@ -128,36 +128,52 @@ the table. **Scrape this class** still does just the one that's open.
 If the page reloads mid-run it resumes where it stopped, and it checks the page's own
 class code before every query, so a reload can't make it scrape the wrong section.
 
-### 7. Gradebook: quota, short months and marking periods
+### 7. Gradebook: quota, which months count, marking periods
 
 Set the **monthly quota** (32 by default). Deficits carry forward and are paid off
 before anything counts toward the current month. Surpluses **do not** bank.
 
-**Short months.** August and June are rarely full months. Put the exceptions in the
-*Short months* field, comma separated:
+#### Which months count is yours, not the app's
 
-```
-Aug=0, Jun=16
-```
+Under the quota is a grid with every month of the school year. The app has no opinion
+about which months are short:
 
-Every other month uses the base quota. A month set to `0` requires nothing — but work
-done in it still pays off an earlier deficit, so a short month can be a catch-up month.
+- **Untick a month** and it is left out of the ledger entirely — no requirement, no row,
+  no effect on the balance. If you don't start counting until September, untick August
+  and the year begins clean: 32 topics in September means **zero** carried into October.
+- **Type a number** for a month to give it its own requirement. Leave it blank and it
+  uses the quota above.
+- A month set to **0** requires nothing, but work done in it still pays off an earlier
+  deficit — so a short month can be a catch-up month.
 
-Worked example, base 32 with `Aug=0, Jun=16`:
+**Count every month** puts the whole grid back to the base quota.
 
-| Month | Did | Required | Makeup | Counted | Short | Balance |
+#### A month that hasn't ended isn't a shortfall
+
+A month still in progress is marked `*` and its requirement shows as **not due yet**.
+Students have the rest of the month to meet it, so it is never charged against them.
+Work done during the month still pays off earlier debt, so a balance can improve
+mid-month but can't get worse because of the month it's in. The month is scored
+normally once it ends.
+
+#### Worked example
+
+Counting from September, base 32, with today in December:
+
+| Month | Did | Needs | Makeup | Counted | Short | Balance |
 | --- | --- | --- | --- | --- | --- | --- |
-| Aug | 5 | 0 | 0 | 0 | 0 | 0 |
-| Sep | 34 | 32 | 0 | 32 | 0 | 0 |
-| Oct | 24 | 32 | 0 | 24 | 8 | −8 |
-| Nov | 0 | 32 | 0 | 0 | 32 | −40 |
-| Dec | 40 | 32 | 32 | 8 | 24 | −32 |
+| Aug | 0 | *not counted* | — | — | — | 0 |
+| Sep | 32 | 32 | 0 | 32 | 0 | 0 |
+| Oct | 0 | 32 | 0 | 0 | 32 | −32 |
+| Nov | 29 | 32 | 29 | 0 | 32 | −35 |
+| Dec `*` | 0 | 32 | 0 | 0 | *not due yet* | −35 |
 
-December is the point of the whole thing: they did **40**, more than the quota, and are
-still **32 behind**, because 32 of those 40 were paying off November. September's extra
-2 did not bank.
+November is the shape worth understanding: they did 29, but all 29 went to paying off
+October, so nothing counted toward November itself and they're still short.
 
-**Marking periods** take one per line, `Name, end date` or `Name, start, end`:
+#### Marking periods
+
+One per line, `Name, end date` or `Name, start, end`:
 
 ```
 MP1, 2026-09-08, 2026-11-07
@@ -233,7 +249,8 @@ Student downloads use **initials**, never the name: `2026-12-27-Period-4-Report-
 | Column | Meaning |
 | --- | --- |
 | `TopicsCompleted` | The true number done that month. Not capped. |
-| `TopicsRequired` | The quota for *that* month (short-month overrides applied). |
+| `TopicsRequired` | What *that* month required, after your grid. |
+| `MonthStatus` | `complete`, or `in progress` for a month that hasn't ended — its shortfall is held at 0 until it does. |
 | `OpeningBalance` | What they carried in. Negative is a deficit. |
 | `CountedAsMakeup` | How much of this month's work went to paying off that deficit. |
 | `CountedTowardThisMonth` | What was left over and counted for the month itself, capped at the requirement. |

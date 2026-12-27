@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.5.0
+// @version      2.6.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -170,6 +170,7 @@
       aliases: {},              // class code -> friendly label, e.g. "Period 4"
       quotaOverrides: '',       // "Aug=0, Jun=16" -- short months
       classKeys: [],            // class keys ticked for a multi-class run
+      monthRules: {},           // month -> {on, quota}; set by the teacher only
       exportScope: 'all',       // 'all' | 'class' -- governs every export action
       exportView: 'summary',    // summary | monthly | pivot | rows
       pos: null,                // {left, top}, persisted across reloads
@@ -1138,6 +1139,49 @@
    * A quota of 0 requires nothing, but work done still pays down an earlier
    * deficit, so a short month can be a catch-up month.
    */
+  /**
+   * True while a calendar month is still running, or has not started.
+   * The requirement for such a month is not due, so it is not counted as debt.
+   */
+  function monthIsUnfinished(y, m, now) {
+    const d = now || new Date();
+    const curY = d.getFullYear();
+    const curM = d.getMonth() + 1;
+    return y > curY || (y === curY && m >= curM);
+  }
+
+  /** School-year month order: August first, July last. */
+  const SCHOOL_MONTHS = [8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7];
+
+  /**
+   * Per-month rules, entirely the teacher's. Nothing is inferred: a month is
+   * counted unless it is switched off, and its requirement is the base quota
+   * unless a number is typed for it.
+   *
+   *   { "8": { on: false },            August not counted at all
+   *     "6": { on: true, quota: 16 } } June needs 16 instead of the base
+   */
+  function monthRules() {
+    const raw = prefs().monthRules || {};
+    const out = {};
+    for (const m of SCHOOL_MONTHS) {
+      const r = raw[m] || raw[String(m)] || {};
+      const q = (r.quota === '' || r.quota == null) ? null : Number(r.quota);
+      out[m] = { on: r.on !== false, quota: Number.isFinite(q) ? q : null };
+    }
+    return out;
+  }
+
+  /** month -> required topics, for months that are counted at all. */
+  function quotaMap(base) {
+    const rules = monthRules();
+    const map = {};
+    for (const m of SCHOOL_MONTHS) if (rules[m].on) map[m] = rules[m].quota == null ? base : rules[m].quota;
+    return map;
+  }
+
+  const monthCounted = (m) => monthRules()[m] !== undefined && monthRules()[m].on;
+
   function parseQuotaOverrides(text) {
     const map = {};
     const errors = [];
@@ -1156,7 +1200,19 @@
 
   /** The quota that applies to a given calendar month. */
   const quotaFor = (month, base, overrides) =>
-    (overrides && overrides[month] != null ? overrides[month] : base);
+    (overrides && overrides[month] != null && month !== '__off'
+      ? overrides[month] : base);
+
+  /** The override object the ledger wants, built from the teacher's rules. */
+  function ledgerOverrides(base) {
+    const rules = monthRules();
+    const map = { __off: {} };
+    for (const m of SCHOOL_MONTHS) {
+      if (!rules[m].on) map.__off[m] = true;
+      else if (rules[m].quota != null) map[m] = rules[m].quota;
+    }
+    return map;
+  }
 
   function ledgerRecords(rows, quota, carrySurplus, overrides) {
     const people = new Map();
@@ -1204,12 +1260,25 @@
           source = `day (${ds.length} day${ds.length === 1 ? '' : 's'})`;
           src = ds;
         }
+        // A month the teacher switched off is left out of the ledger entirely:
+        // no requirement, no balance change, no row.
+        if (overrides && overrides.__off && overrides.__off[m]) continue;
         const required = quotaFor(m, quota, overrides);
         const q = applyQuota(balance, completed, required, carrySurplus);
+
+        // A month that has not finished cannot be a shortfall yet: they still
+        // have days left to meet it. Work done still pays off an earlier
+        // deficit, so the balance can improve during the month but never
+        // worsen because of the month's own requirement.
+        const pending = monthIsUnfinished(y, m);
+        if (pending) {
+          q.shortfall = 0;
+          q.closing = Math.min(0, q.opening + completed);
+        }
         balance = q.closing;
         const f = freshness(src);
         out.push({ classCode: p.classCode, className: p.className, student: p.student,
-          monthKey: mk, y, m, source, quota: required, completed, attempted,
+          monthKey: mk, y, m, source, quota: required, completed, attempted, pending,
           minutes: round2(minutes), q, oldest: f.oldest, newest: f.newest });
       }
     }
@@ -1834,14 +1903,15 @@
   function monthlyMatrix(records) {
     const head = ['Class', 'Student', 'Month', 'TopicsCompleted', 'TopicsRequired',
       'OpeningBalance', 'CountedAsMakeup', 'CountedTowardThisMonth',
-      'StillShortThisMonth', 'AboveRequirement', 'ClosingBalance',
+      'StillShortThisMonth', 'AboveRequirement', 'ClosingBalance', 'MonthStatus',
       'TopicsAttempted', 'MinutesInAleks', 'FiguresFrom', 'LastScraped', 'ExportedAt'];
     const exportedAt = nowStamp();
     const out = [head];
     for (const r of records) {
       out.push([displayName(r.classCode, r.className) || r.classCode, r.student,
         r.monthKey, r.completed, r.quota, r.q.opening, r.q.makeup, r.q.applied,
-        r.q.shortfall, r.q.surplus, r.q.closing, r.attempted, r.minutes,
+        r.q.shortfall, r.q.surplus, r.q.closing,
+        r.pending ? 'in progress' : 'complete', r.attempted, r.minutes,
         r.source, humanStamp(r.newest), exportedAt]);
     }
     return out;
@@ -1874,17 +1944,24 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.5.0'],
+      ['Scraper version', '2.6.0'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
     ].concat(counts).concat([
       ['Classes', Array.from(classes.entries()).map(([c, n]) => `${n} (${c})`).join('; ')],
       ['Monthly quota', Number(p.monthlyQuota) || 0],
-      ['Quota overrides', overrides && Object.keys(overrides).length
-        ? Object.keys(overrides).sort((a, b) => a - b)
+      ['Months not counted', (() => {
+        const off = Object.keys((overrides && overrides.__off) || {});
+        return off.length ? off.sort((a, b) => a - b)
+          .map((m) => MONTH_NAMES[m - 1]).join(', ') : 'none';
+      })()],
+      ['Months with their own requirement', (() => {
+        const ks = Object.keys(overrides || {}).filter((k) => k !== '__off');
+        return ks.length ? ks.sort((a, b) => a - b)
           .map((m) => `${MONTH_NAMES[m - 1]} = ${overrides[m]}`).join('; ')
-        : 'none (every month uses the base quota)'],
+        : 'none (every counted month uses the base quota)';
+      })()],
       ['Carry surplus forward', p.carrySurplus === true ? 'yes' : 'no'],
       ['Marking periods', periods.length
         ? periods.map((x) => `${x.name} ${x.start}..${x.end}`).join('; ') : 'none defined'],
@@ -1900,9 +1977,8 @@
     const carry = p.carrySurplus;
     const { periods, errors } = parseMarkingPeriods(p.markingPeriods);
     errors.forEach((e) => log(e, 'warn'));
-    const ov = parseQuotaOverrides(p.quotaOverrides);
-    ov.errors.forEach((e) => log(e, 'warn'));
-    const led = ledgerRecords(rows, quota, carry, ov.map);
+    const ov = ledgerOverrides();
+    const led = ledgerRecords(rows, quota, carry, ov);
     const mps = markingPeriodRecords(rows, periods, quota, carry);
     const monthKeys = Array.from(new Set(led.map((r) => r.monthKey))).sort();
     // Info first: it says what the rest of the file is and when it was taken.
@@ -2104,7 +2180,7 @@
   function ledgerByStudent(rows) {
     const p = prefs();
     const recs = ledgerRecords(rows, Number(p.monthlyQuota) || 0, p.carrySurplus,
-      parseQuotaOverrides(p.quotaOverrides).map);
+      ledgerOverrides());
     const byStudent = new Map();
     for (const r of recs) {
       const k = `${r.classCode}|${r.student}`;
@@ -2121,12 +2197,15 @@
   // figures behind it. The table is also the chart's table view, which the
   // palette's relief rule requires on a light surface.
   // ===========================================================================
-  const REPORT_COLS = ['Month', 'Did', 'Makeup', 'Counted', 'Short', 'Over', 'Balance'];
+  const REPORT_COLS = ['Month', 'Did', 'Needs', 'Makeup', 'Counted', 'Short',
+    'Over', 'Balance'];
 
   function reportRows(recs) {
     return recs.map((r) => [
-      `${MONTH_NAMES[r.m - 1].slice(0, 3)} ${r.y}`,
-      r.completed, r.q.makeup, r.q.applied, r.q.shortfall, r.q.surplus, r.q.closing,
+      `${MONTH_NAMES[r.m - 1].slice(0, 3)} ${r.y}${r.pending ? ' *' : ''}`,
+      r.completed, r.quota, r.q.makeup, r.q.applied,
+      r.pending ? 'not due yet' : r.q.shortfall,
+      r.q.surplus, r.q.closing,
     ]);
   }
 
@@ -2233,8 +2312,9 @@
       const tr = el('tr');
       row.forEach((v, c) => {
         const td = el('td', { text: v == null ? '' : String(v) });
-        if (c === 6 && Number(v) < 0) td.className = 'tnt-neg';
+        if (c === 7 && Number(v) < 0) td.className = 'tnt-neg';
         if (c === 1) td.className = 'tnt-strong';
+        if (c === 5 && v === 'not due yet') td.className = 'tnt-pending';
         tr.appendChild(td);
       });
       tb.appendChild(tr);
@@ -2242,9 +2322,11 @@
     tbl.appendChild(tb);
     card.appendChild(el('div', { class: 'tnt-modal-scroll' }, [tbl]));
     card.appendChild(el('div', { class: 'tnt-note',
-      text: 'Did is the true number of topics completed that month. Makeup is the ' +
-            'part that paid off an earlier deficit, Counted is what applied to the ' +
-            'month itself, and Balance is what carries forward.' }));
+      text: 'Did is the true number completed that month; Needs is what that month ' +
+            'required. Makeup paid off an earlier deficit, Counted applied to the ' +
+            'month itself, and Balance carries forward. A month marked * has not ' +
+            'finished, so its requirement is not counted as a shortfall yet \u2014 ' +
+            'work done still pays off earlier debt.' }));
 
     // Filenames carry initials, never the student's name.
     const ini = initialsOf(who);
@@ -2268,6 +2350,7 @@
       text: `Downloads are named ${nameFor('…')} — initials only, never the name.` }));
 
     const overlay = el('div', { class: 'tnt-modal', id: 'aleks-tnt-modal',
+      'data-theme': prefs().theme || 'auto',
       onclick: (e) => { if (e.target === overlay) closeStudentReport(); } }, [card]);
     document.body.appendChild(overlay);
     document.addEventListener('keydown', reportKeydown, true);
@@ -2282,20 +2365,21 @@
   // is a real choice. Auto defers to prefers-color-scheme.
   // ===========================================================================
   const CSS = `
-#aleks-tnt-panel{
+#aleks-tnt-panel,.tnt-modal{
  --bg:#ffffff; --fg:#1f2626; --muted:#44514f; --line:#c7d0d0; --line-soft:#dde3e3;
  --accent:#0b6e6e; --accent-fg:#ffffff; --sunken:#f6f8f8; --status:#f1f6f6;
- --ok:#0a6b3d; --warn:#8a5a00; --err:#a11111; --shadow:rgba(0,0,0,.18);
+ --ok:#0a6b3d; --warn:#8a5a00; --err:#a11111; --shadow:rgba(0,0,0,.18)}
+#aleks-tnt-panel{
  position:fixed;right:12px;bottom:12px;width:378px;max-height:84vh;display:flex;
  flex-direction:column;z-index:2147483000;background:var(--bg);color:var(--fg);
  border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 24px var(--shadow);
  font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-#aleks-tnt-panel[data-theme="dark"]{
+#aleks-tnt-panel[data-theme="dark"],.tnt-modal[data-theme="dark"]{
  --bg:#182020; --fg:#e6eceb; --muted:#9fb0ae; --line:#2e3a3a; --line-soft:#2e3a3a;
  --accent:#0e8c8c; --accent-fg:#ffffff; --sunken:#101616; --status:#101616;
  --ok:#4cc38a; --warn:#e0a33a; --err:#ff8a8a; --shadow:rgba(0,0,0,.5)}
 @media (prefers-color-scheme:dark){
- #aleks-tnt-panel[data-theme="auto"]{
+ #aleks-tnt-panel[data-theme="auto"],.tnt-modal[data-theme="auto"]{
   --bg:#182020; --fg:#e6eceb; --muted:#9fb0ae; --line:#2e3a3a; --line-soft:#2e3a3a;
   --accent:#0e8c8c; --accent-fg:#ffffff; --sunken:#101616; --status:#101616;
   --ok:#4cc38a; --warn:#e0a33a; --err:#ff8a8a; --shadow:rgba(0,0,0,.5)}}
@@ -2359,6 +2443,17 @@
 #aleks-tnt-panel .tnt-chart-host{overflow:auto;max-width:100%;margin:6px 0;
  border:1px solid var(--line-soft);border-radius:6px;background:var(--surface-chart,transparent)}
 #aleks-tnt-panel .tnt-chart-host svg{display:block}
+#aleks-tnt-panel .tnt-quota-grid{display:grid;grid-template-columns:repeat(3,1fr);
+ gap:3px 6px;margin:6px 0}
+#aleks-tnt-panel .tnt-quota-row{display:flex;align-items:center;gap:4px;margin:0;
+ font-size:12px}
+#aleks-tnt-panel .tnt-quota-row.tnt-off .tnt-quota-m{text-decoration:line-through;
+ opacity:.55}
+#aleks-tnt-panel .tnt-quota-m{width:26px;color:var(--muted)}
+#aleks-tnt-panel input.tnt-quota-num{width:100%;min-width:0;font:inherit;font-size:12px;
+ padding:2px 4px;border:1px solid var(--line);border-radius:4px;background:var(--bg);
+ color:var(--fg)}
+#aleks-tnt-panel input.tnt-quota-num:disabled{opacity:.45}
 #aleks-tnt-panel .tnt-class-list{max-height:170px;overflow:auto;margin:6px 0;
  border:1px solid var(--line-soft);border-radius:6px}
 #aleks-tnt-panel .tnt-class-row{display:flex;align-items:center;gap:7px;padding:4px 8px;
@@ -2373,7 +2468,8 @@
 .tnt-modal{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.45);
  display:flex;align-items:center;justify-content:center;padding:20px;
  font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
-.tnt-modal .tnt-modal-card{background:var(--bg);color:var(--fg);border:1px solid var(--line);
+.tnt-modal .tnt-modal-card{background:var(--bg,#fff);color:var(--fg,#1f2626);
+ border:1px solid var(--line);
  border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,.35);max-width:min(860px,96vw);
  max-height:92vh;overflow:auto;padding:14px 16px}
 .tnt-modal .tnt-modal-head{display:flex;align-items:flex-start;gap:12px;
@@ -2396,6 +2492,7 @@
 .tnt-modal table.tnt-table thead th{position:sticky;top:0;background:var(--sunken);
  color:var(--muted);font-weight:600}
 .tnt-modal td.tnt-neg{color:var(--err);font-weight:600}
+.tnt-modal td.tnt-pending{color:var(--muted);font-style:italic}
 .tnt-modal td.tnt-strong{font-weight:600}
 .tnt-modal .tnt-note{font-size:11px;color:var(--muted);margin:6px 0}
 .tnt-modal .tnt-export-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
@@ -2665,19 +2762,66 @@
         box, el('span', { text: g.charAt(0).toUpperCase() + g.slice(1) }),
       ]));
     }
-    const ovIn = el('input', { type: 'text', id: 'tnt-quota-ov',
-      placeholder: 'e.g. Aug=0, Jun=16' });
-    ovIn.value = p.quotaOverrides || '';
-    ovIn.onchange = () => {
-      const parsed = parseQuotaOverrides(ovIn.value);
-      parsed.errors.forEach((e) => log(e, 'warn'));
-      setPrefs({ quotaOverrides: ovIn.value });
-      const ks = Object.keys(parsed.map).sort((a, b) => a - b);
-      log(ks.length
-        ? `Quota overrides: ${ks.map((m) => `${MONTH_NAMES[m - 1].slice(0, 3)}=${parsed.map[m]}`).join(', ')}`
-        : 'Quota overrides cleared.', 'ok');
+    // Every month is listed with its own switch and number. Nothing is assumed
+    // about which months are short -- the app has no opinion, the teacher sets
+    // each one.
+    const monthGridHost = el('div', { class: 'tnt-quota-grid', id: 'tnt-quota-grid' });
+
+    const writeRule = (m, patch) => {
+      const all = Object.assign({}, prefs().monthRules || {});
+      all[m] = Object.assign({ on: true, quota: null }, all[m] || {}, patch);
+      setPrefs({ monthRules: all });
     };
-    fsG.appendChild(el('label', { text: 'Short months' }, [ovIn]));
+
+    const renderQuotaGrid = () => {
+      monthGridHost.textContent = '';
+      const base = Number(prefs().monthlyQuota) || 0;
+      const rules = monthRules();
+      for (const m of SCHOOL_MONTHS) {
+        const r = rules[m];
+        const on = el('input', { type: 'checkbox', 'aria-label':
+          `Count ${MONTH_NAMES[m - 1]}` });
+        on.checked = r.on;
+        const num = el('input', { type: 'number', min: '0', max: '999',
+          class: 'tnt-quota-num', placeholder: String(base),
+          'aria-label': `Topics required in ${MONTH_NAMES[m - 1]}` });
+        num.value = r.quota == null ? '' : String(r.quota);
+        num.disabled = !r.on;
+        on.onchange = () => {
+          writeRule(m, { on: on.checked });
+          num.disabled = !on.checked;
+          renderQuotaGrid();
+          log(`${MONTH_NAMES[m - 1]} ${on.checked ? 'counted' : 'not counted'}.`, 'ok');
+        };
+        num.onchange = () => {
+          const v = num.value.trim();
+          writeRule(m, { quota: v === '' ? null : Math.max(0, Number(v) || 0) });
+          log(v === '' ? `${MONTH_NAMES[m - 1]} uses the base quota (${base}).`
+            : `${MONTH_NAMES[m - 1]} requires ${Math.max(0, Number(v) || 0)}.`, 'ok');
+          renderQuotaGrid();
+        };
+        const row = el('label', { class: 'tnt-quota-row' + (r.on ? '' : ' tnt-off') }, [on]);
+        row.appendChild(el('span', { class: 'tnt-quota-m',
+          text: MONTH_NAMES[m - 1].slice(0, 3) }));
+        row.appendChild(num);
+        monthGridHost.appendChild(row);
+      }
+    };
+
+    fsG.appendChild(el('div', { class: 'tnt-note',
+      text: 'Each month, your call. Untick a month to leave it out of the ledger ' +
+            'entirely \u2014 no requirement, no effect on the balance. Leave a ' +
+            'number blank to use the quota above, or type one for that month. ' +
+            'A month set to 0 requires nothing, but work done in it still pays ' +
+            'off an earlier deficit.' }));
+    fsG.appendChild(monthGridHost);
+    fsG.appendChild(el('div', { class: 'tnt-export-row' }, [
+      el('button', { class: 'tnt-btn sec', text: 'Count every month',
+        onclick: () => { setPrefs({ monthRules: {} }); renderQuotaGrid(); renderStatus();
+          log('Every month counted, all at the base quota.', 'ok'); } }),
+    ]));
+    renderQuotaGrid();
+
     fsG.appendChild(el('div', { class: 'tnt-note',
       text: 'Months needing a different number, comma separated \u2014 ' +
             '"Aug=0, Jun=16". Everything else uses the quota above. A month set ' +
@@ -2991,7 +3135,7 @@
       if (!rows.length) return { m: null, title: scopeLabel(), rows };
       if (q.exportView === 'summary' || q.exportView === 'monthly') {
         const led = ledgerRecords(rows, Number(q.monthlyQuota) || 0, q.carrySurplus,
-          parseQuotaOverrides(q.quotaOverrides).map);
+          ledgerOverrides());
         if (q.exportView === 'summary') {
           return { m: studentSummaryMatrix(led),
             title: `${scopeLabel()} \u00b7 one row per student`, rows, item: 'Summary' };
