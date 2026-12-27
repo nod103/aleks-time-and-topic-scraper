@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.6.1
+// @version      2.7.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -1944,7 +1944,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.6.1'],
+      ['Scraper version', '2.7.0'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -2212,11 +2212,25 @@
   function closeStudentReport() {
     const m = document.getElementById('aleks-tnt-modal');
     if (m) m.remove();
+    // Removing a listener that was never added is a no-op, so stepping from one
+    // student to the next cannot stack duplicates.
     document.removeEventListener('keydown', reportKeydown, true);
+    reportNav = { prev: null, next: null };
   }
 
+  // Set by showStudentReport so the arrow keys and the header buttons agree.
+  let reportNav = { prev: null, next: null };
+
   function reportKeydown(e) {
-    if (e.key === 'Escape') { e.stopPropagation(); closeStudentReport(); }
+    if (e.key === 'Escape') { e.stopPropagation(); closeStudentReport(); return; }
+    // Ignore the arrows while someone is typing in a field inside the modal.
+    const t = e.target;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    if (e.key === 'ArrowLeft' && reportNav.prev) {
+      e.preventDefault(); e.stopPropagation(); showStudentReport(reportNav.prev);
+    } else if (e.key === 'ArrowRight' && reportNav.next) {
+      e.preventDefault(); e.stopPropagation(); showStudentReport(reportNav.next);
+    }
   }
 
   /**
@@ -2285,15 +2299,40 @@
       (closing < 0 ? `Carrying ${closing} into the next month.` : 'Up to date.');
     const svg = buildChartSvg(recs, title, sub);
 
+    // Step through students in the same order the panel's dropdown lists them.
+    const keys = Array.from(by.keys()).sort();
+    const at = keys.indexOf(key);
+    const prevKey = keys.length > 1 ? keys[(at - 1 + keys.length) % keys.length] : null;
+    const nextKey = keys.length > 1 ? keys[(at + 1) % keys.length] : null;
+    reportNav = { prev: prevKey, next: nextKey };
+
+    const nameOf = (k) => {
+      const rr = by.get(k);
+      return rr && rr.length ? rr[0].student : '';
+    };
+
     const card = el('div', { class: 'tnt-modal-card', role: 'dialog', 'aria-modal': 'true',
       'aria-label': `Report for ${title}` });
+    const nav = el('div', { class: 'tnt-modal-nav' }, [
+      el('button', { class: 'tnt-navbtn', text: '\u2039', disabled: !prevKey ? 'disabled' : null,
+        title: prevKey ? `Previous: ${nameOf(prevKey)}  (left arrow)` : 'Only one student',
+        'aria-label': 'Previous student',
+        onclick: () => prevKey && showStudentReport(prevKey) }),
+      el('span', { class: 'tnt-modal-count',
+        text: keys.length > 1 ? `${at + 1} of ${keys.length}` : '1 of 1' }),
+      el('button', { class: 'tnt-navbtn', text: '\u203a', disabled: !nextKey ? 'disabled' : null,
+        title: nextKey ? `Next: ${nameOf(nextKey)}  (right arrow)` : 'Only one student',
+        'aria-label': 'Next student',
+        onclick: () => nextKey && showStudentReport(nextKey) }),
+      el('button', { class: 'tnt-x', text: '\u00d7', 'aria-label': 'Close',
+        onclick: closeStudentReport }),
+    ]);
     const head = el('div', { class: 'tnt-modal-head' }, [
       el('div', {}, [
         el('div', { class: 'tnt-modal-title', text: title }),
         el('div', { class: 'tnt-modal-sub', text: sub }),
       ]),
-      el('button', { class: 'tnt-x', text: '\u00d7', 'aria-label': 'Close',
-        onclick: closeStudentReport }),
+      nav,
     ]);
     card.appendChild(head);
 
@@ -2354,6 +2393,12 @@
       onclick: (e) => { if (e.target === overlay) closeStudentReport(); } }, [card]);
     document.body.appendChild(overlay);
     document.addEventListener('keydown', reportKeydown, true);
+    // So the panel and the modal never disagree about who is selected.
+    const sel = document.getElementById('tnt-chart-student');
+    if (sel && sel.value !== key) {
+      const has = Array.prototype.some.call(sel.options, (o) => o.value === key);
+      if (has) sel.value = key;
+    }
     const x = card.querySelector('.tnt-x');
     if (x) x.focus();
   }
@@ -2480,6 +2525,13 @@
 .tnt-modal .tnt-x{background:none;border:0;color:var(--muted);font-size:22px;
  line-height:1;cursor:pointer;padding:0 4px}
 .tnt-modal .tnt-x:hover{color:var(--fg)}
+.tnt-modal .tnt-modal-nav{display:flex;align-items:center;gap:4px;flex:none}
+.tnt-modal .tnt-navbtn{background:none;border:1px solid var(--line);color:var(--fg);
+ font-size:17px;line-height:1;cursor:pointer;padding:2px 9px;border-radius:6px}
+.tnt-modal .tnt-navbtn:hover:not(:disabled){background:var(--sunken)}
+.tnt-modal .tnt-navbtn:disabled{opacity:.35;cursor:default}
+.tnt-modal .tnt-modal-count{font-size:11px;color:var(--muted);min-width:52px;
+ text-align:center;white-space:nowrap}
 .tnt-modal .tnt-chart-host{overflow:auto;border:1px solid var(--line-soft);
  border-radius:6px;margin:8px 0}
 .tnt-modal .tnt-chart-host svg{display:block}
@@ -2528,7 +2580,9 @@
       if (k === 'class') n.className = v;
       else if (k === 'text') n.textContent = v;
       else if (k.startsWith('on')) n[k] = v;
-      else n.setAttribute(k, v);
+      // null / undefined / false means "leave the attribute off". Without this,
+      // disabled: null would set disabled="null", and any value disables.
+      else if (v !== null && v !== undefined && v !== false) n.setAttribute(k, v);
     });
     (kids || []).forEach((k) => n.appendChild(k));
     return n;

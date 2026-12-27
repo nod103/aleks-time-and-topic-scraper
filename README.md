@@ -201,6 +201,10 @@ own requirement rather than one line across the chart.
 
 Clicking any student's row in the export preview opens the same report.
 
+**Step between students without closing it.** The header has `‹` and `›` buttons and a
+position counter, and the left/right arrow keys do the same. It wraps at both ends, and
+the panel's dropdown stays in step, so the two never disagree about who's selected.
+
 The chart answers the question the spreadsheet makes you reconstruct: *they did 40 in
 December, so why are they still behind?* The orange band is the eight that went to
 paying off November, the blue is what actually counted, and the red bar below the line
