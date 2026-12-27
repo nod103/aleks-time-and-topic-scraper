@@ -148,13 +148,17 @@ about which months are short:
 
 **Count every month** puts the whole grid back to the base quota.
 
-#### A month that hasn't ended isn't a shortfall
+#### A month still running is scored, and labelled
 
-A month still in progress is marked `*` and its requirement shows as **not due yet**.
-Students have the rest of the month to meet it, so it is never charged against them.
-Work done during the month still pays off earlier debt, so a balance can improve
-mid-month but can't get worse because of the month it's in. The month is scored
-normally once it ends.
+A month in progress is scored like any other: **Short** is how many topics are still
+outstanding *right now*, and **Balance** is where the student would stand if the month
+ended today. The month is marked `*`, the chart's axis shows how many days are left, and
+the workbook's `MonthStatus` reads `in progress (5 days left)`.
+
+Earlier versions held the shortfall at zero for an unfinished month. That was worse than
+useless: a student opening December at −10 who had done 24 of 32 showed a balance of
+**0**, which reads as "caught up" while 18 topics were still outstanding. The figures are
+now always real and the caveat is reported beside them, not folded into them.
 
 #### Worked example
 
@@ -166,10 +170,11 @@ Counting from September, base 32, with today in December:
 | Sep | 32 | 32 | 0 | 32 | 0 | 0 |
 | Oct | 0 | 32 | 0 | 0 | 32 | −32 |
 | Nov | 29 | 32 | 29 | 0 | 32 | −35 |
-| Dec `*` | 0 | 32 | 0 | 0 | *not due yet* | −35 |
+| Dec `*` | 0 | 32 | 0 | 0 | 32 | −35 |
 
 November is the shape worth understanding: they did 29, but all 29 went to paying off
-October, so nothing counted toward November itself and they're still short.
+October, so nothing counted toward November itself and they're still short. December is
+marked `*` because it hasn't ended — its 32 is still reachable.
 
 #### Marking periods
 
@@ -254,7 +259,7 @@ Student downloads use **initials**, never the name: `2026-12-27-Period-4-Report-
 | --- | --- |
 | `TopicsCompleted` | The true number done that month. Not capped. |
 | `TopicsRequired` | What *that* month required, after your grid. |
-| `MonthStatus` | `complete`, or `in progress` for a month that hasn't ended — its shortfall is held at 0 until it does. |
+| `MonthStatus` | `complete`, or `in progress (N days left)` for a month that hasn't ended. The figures are real either way. |
 | `OpeningBalance` | What they carried in. Negative is a deficit. |
 | `CountedAsMakeup` | How much of this month's work went to paying off that deficit. |
 | `CountedTowardThisMonth` | What was left over and counted for the month itself, capped at the requirement. |

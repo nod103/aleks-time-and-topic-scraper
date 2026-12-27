@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.7.0
+// @version      2.7.1
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -1150,6 +1150,18 @@
     return y > curY || (y === curY && m >= curM);
   }
 
+  /**
+   * Days still available in a month that has not finished, counting today.
+   * 0 for a month already over.
+   */
+  function daysLeftIn(y, m, now) {
+    const d = now || new Date();
+    if (!monthIsUnfinished(y, m, d)) return 0;
+    const lastDay = new Date(y, m, 0).getDate();
+    if (y > d.getFullYear() || m > (d.getMonth() + 1)) return lastDay;  // not started
+    return Math.max(0, lastDay - d.getDate() + 1);
+  }
+
   /** School-year month order: August first, July last. */
   const SCHOOL_MONTHS = [8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7];
 
@@ -1266,19 +1278,19 @@
         const required = quotaFor(m, quota, overrides);
         const q = applyQuota(balance, completed, required, carrySurplus);
 
-        // A month that has not finished cannot be a shortfall yet: they still
-        // have days left to meet it. Work done still pays off an earlier
-        // deficit, so the balance can improve during the month but never
-        // worsen because of the month's own requirement.
+        // An unfinished month is scored exactly like any other: the shortfall is
+        // how far short they are RIGHT NOW, and the balance is where they would
+        // stand if the month ended today. Zeroing it was worse than useless --
+        // an opening of -10 against 24 done collapsed to a balance of 0, which
+        // read as "caught up" while 18 topics were still outstanding. The fact
+        // that the month is still running is reported alongside the figures
+        // instead of being folded into them.
         const pending = monthIsUnfinished(y, m);
-        if (pending) {
-          q.shortfall = 0;
-          q.closing = Math.min(0, q.opening + completed);
-        }
         balance = q.closing;
         const f = freshness(src);
         out.push({ classCode: p.classCode, className: p.className, student: p.student,
           monthKey: mk, y, m, source, quota: required, completed, attempted, pending,
+          daysLeft: pending ? daysLeftIn(y, m) : 0,
           minutes: round2(minutes), q, oldest: f.oldest, newest: f.newest });
       }
     }
@@ -1911,7 +1923,8 @@
       out.push([displayName(r.classCode, r.className) || r.classCode, r.student,
         r.monthKey, r.completed, r.quota, r.q.opening, r.q.makeup, r.q.applied,
         r.q.shortfall, r.q.surplus, r.q.closing,
-        r.pending ? 'in progress' : 'complete', r.attempted, r.minutes,
+        r.pending ? `in progress (${r.daysLeft} day${r.daysLeft === 1 ? '' : 's'} left)`
+          : 'complete', r.attempted, r.minutes,
         r.source, humanStamp(r.newest), exportedAt]);
     }
     return out;
@@ -1944,7 +1957,7 @@
       ['Field', 'Value'],
       ['Generated', nowStamp()],
       ['Source', 'ALEKS Class Time & Topic report'],
-      ['Scraper version', '2.7.0'],
+      ['Scraper version', '2.7.1'],
       ['Oldest scrape in this export', shortStamp(f.oldest)],
       ['Newest scrape in this export', shortStamp(f.newest)],
       ['Total rows', rows.length],
@@ -2042,8 +2055,8 @@
     // Right gutter holds the quota label outside the plot, so it can never land
     // on top of the last column's value.
     const padR = quota > 0 ? 62 : 16;
-    const padT = 62;
-    const padB = 54;
+    let padT = 62;   // set properly once the subtitle has been wrapped
+    const padB = records.some((r) => r.pending) ? 64 : 54;
     const plotW = Math.max(n * colW, 180);
     const plotH = 220;
 
@@ -2056,7 +2069,28 @@
     // ~6.2px per character at font-size 10, plus the swatch and the gap.
     const legendW = legend.reduce((a, x) => a + 24 + x[0].length * 6.2, 0);
 
-    const W = Math.max(padL + plotW + padR, padL + Math.ceil(legendW) + 8);
+    const W = Math.max(padL + plotW + padR, padL + Math.ceil(legendW) + 8, 340);
+
+    // The subtitle carries real information now (what is still outstanding and
+    // how long is left), so it has to wrap rather than run off the edge.
+    const wrapText = (text, maxChars, maxLines) => {
+      const words = String(text || '').split(/\s+/).filter(Boolean);
+      const lines = [];
+      let line = '';
+      for (const w of words) {
+        const next = line ? `${line} ${w}` : w;
+        if (next.length <= maxChars) { line = next; continue; }
+        if (line) lines.push(line);
+        line = w;
+        if (lines.length === maxLines) break;
+      }
+      if (line && lines.length < maxLines) lines.push(line);
+      return lines;
+    };
+    const subLines = subtitle
+      ? wrapText(subtitle, Math.max(24, Math.floor((W - padL - 10) / 5.4)), 3) : [];
+    padT = 30 + Math.max(1, subLines.length) * 14 + 8;
+
     const H = padT + plotH + padB;
 
     const maxTop = Math.max(quota, ...records.map((r) => r.completed), 1);
@@ -2071,10 +2105,10 @@
     parts.push(`<rect width="${W}" height="${H}" fill="${c.surface}"/>`);
     parts.push(`<text x="${padL}" y="24" fill="${c.ink}" font-size="14" ` +
       `font-weight="600" font-family="system-ui,sans-serif">${svgEsc(title)}</text>`);
-    if (subtitle) {
-      parts.push(`<text x="${padL}" y="41" fill="${c.ink2}" font-size="11" ` +
-        `font-family="system-ui,sans-serif">${svgEsc(subtitle)}</text>`);
-    }
+    subLines.forEach((line, i) => {
+      parts.push(`<text x="${padL}" y="${40 + i * 14}" fill="${c.ink2}" font-size="11" ` +
+        `font-family="system-ui,sans-serif">${svgEsc(line)}</text>`);
+    });
 
     // Gridlines and y labels at a round step.
     const step = span <= 24 ? 4 : span <= 60 ? 8 : span <= 120 ? 16 : 32;
@@ -2159,6 +2193,13 @@
       parts.push(`<text x="${cx}" y="${padT + plotH + 28}" fill="${c.ink2}" ` +
         `font-size="9" text-anchor="middle" font-family="system-ui,sans-serif">` +
         `${String(r.y).slice(2)}</text>`);
+      // A month still running is marked on the axis, so the chart carries the
+      // same caveat as the table rather than relying on the reader knowing.
+      if (r.pending) {
+        parts.push(`<text x="${cx}" y="${padT + plotH + 39}" fill="${c.ink2}" ` +
+          `font-size="8" text-anchor="middle" font-style="italic" opacity="0.85" ` +
+          `font-family="system-ui,sans-serif">${r.daysLeft}d left</text>`);
+      }
     });
 
     // Legend: identity is never carried by colour alone.
@@ -2203,8 +2244,7 @@
   function reportRows(recs) {
     return recs.map((r) => [
       `${MONTH_NAMES[r.m - 1].slice(0, 3)} ${r.y}${r.pending ? ' *' : ''}`,
-      r.completed, r.quota, r.q.makeup, r.q.applied,
-      r.pending ? 'not due yet' : r.q.shortfall,
+      r.completed, r.quota, r.q.makeup, r.q.applied, r.q.shortfall,
       r.q.surplus, r.q.closing,
     ]);
   }
@@ -2295,8 +2335,17 @@
     const closing = recs[recs.length - 1].q.closing;
     const total = recs.reduce((a, r) => a + (r.completed || 0), 0);
     const title = `${who} \u00b7 ${where}`;
+    const open = recs.filter((r) => r.pending);
+    const openNote = open.length
+      ? ` ${MONTH_NAMES[open[0].m - 1]} is still running \u2014 ` +
+        `${open[0].daysLeft} day${open[0].daysLeft === 1 ? '' : 's'} left` +
+        (open[0].q.shortfall > 0
+          ? `, ${open[0].q.shortfall} topic${open[0].q.shortfall === 1 ? '' : 's'} ` +
+            'still needed to clear it.'
+          : ', already met.')
+      : '';
     const sub = `${total} topics across ${recs.length} month(s), quota ${r0.quota}. ` +
-      (closing < 0 ? `Carrying ${closing} into the next month.` : 'Up to date.');
+      (closing < 0 ? `${closing} as things stand.` : 'Up to date.') + openNote;
     const svg = buildChartSvg(recs, title, sub);
 
     // Step through students in the same order the panel's dropdown lists them.
@@ -2353,7 +2402,7 @@
         const td = el('td', { text: v == null ? '' : String(v) });
         if (c === 7 && Number(v) < 0) td.className = 'tnt-neg';
         if (c === 1) td.className = 'tnt-strong';
-        if (c === 5 && v === 'not due yet') td.className = 'tnt-pending';
+        if (c === 0 && String(v).endsWith('*')) td.className = 'tnt-pending-month';
         tr.appendChild(td);
       });
       tb.appendChild(tr);
@@ -2363,9 +2412,9 @@
     card.appendChild(el('div', { class: 'tnt-note',
       text: 'Did is the true number completed that month; Needs is what that month ' +
             'required. Makeup paid off an earlier deficit, Counted applied to the ' +
-            'month itself, and Balance carries forward. A month marked * has not ' +
-            'finished, so its requirement is not counted as a shortfall yet \u2014 ' +
-            'work done still pays off earlier debt.' }));
+            'month itself, and Balance is where they stand if the month ended ' +
+            'today. A month marked * is still running \u2014 its Short is how many ' +
+            'topics are still outstanding, and there is time left to close it.' }));
 
     // Filenames carry initials, never the student's name.
     const ini = initialsOf(who);
@@ -2546,6 +2595,7 @@
  color:var(--muted);font-weight:600}
 .tnt-modal td.tnt-neg{color:var(--err);font-weight:600}
 .tnt-modal td.tnt-pending{color:var(--muted);font-style:italic}
+.tnt-modal td.tnt-pending-month{font-style:italic}
 .tnt-modal td.tnt-strong{font-weight:600}
 .tnt-modal .tnt-note{font-size:11px;color:var(--muted);margin:6px 0}
 .tnt-modal .tnt-export-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
