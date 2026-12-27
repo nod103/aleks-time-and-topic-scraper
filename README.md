@@ -116,73 +116,55 @@ The log pane reports each step. **Stop** halts after the current step.
 
 ### 6. Other classes
 
-Switch class in ALEKS yourself and press **Scrape this class** again. The active class
-lives in ALEKS's server-side session rather than in the URL — both class URLs are
-byte-identical — so the script cannot navigate between them. Rows accumulate per class
-code, so switching and re-scraping builds a complete set.
+Several sections share the name "Algebra 1B", and the page URL is identical for all of
+them, because the active class lives in server-side session state. The **class code** is
+the only thing that tells them apart.
 
-### 7. Gradebook: quota and marking periods
+Press **Find classes** in Run and the panel reads the breadcrumb's class list — each one
+with its code and student count. Tick the ones you want and press **Scrape selected**:
+the script switches class for you and waits for each to finish loading before reading
+the table. **Scrape this class** still does just the one that's open.
 
-**Topics required per month** (default 32) drives a running ledger. A shortfall carries
-forward, and the next month's topics pay off that debt *before* they count toward the
-current month:
+If the page reloads mid-run it resumes where it stopped, and it checks the page's own
+class code before every query, so a reload can't make it scrape the wrong section.
 
-| | Nov | Dec |
-| --- | --- | --- |
-| Completed | 24 | 32 |
-| Opening balance | 0 | −8 |
-| Makeup applied | 0 | **8** |
-| Applied to this month | 24 | **24** |
-| Shortfall this month | 8 | **8** |
-| Closing balance | −8 | **−8** |
+### 7. Gradebook: quota, short months and marking periods
 
-So December's 32 topics earn only 24 of gradebook credit — the first 8 were makeup — and
-the student is still 8 behind. A 40-topic December would clear the debt and close at 0,
-after which months count clean again. `AppliedToMonth` is capped at the quota, so no
-month can be credited above it.
+Set the **monthly quota** (32 by default). Deficits carry forward and are paid off
+before anything counts toward the current month. Surpluses **do not** bank.
 
-**Surpluses do not bank.** The closing balance is clamped at 0, so only debt rolls
-forward: 40 topics in October does not excuse 24 in November, which still closes at −8.
-The surplus is still reported in `SurplusThisMonth` — it just is not carried.
-
-The **Carry surplus forward** checkbox turns that off, giving a single running balance in
-which an over-quota month banks credit against later shortfalls. It is unticked by
-default.
-
-Both modes keep the raw per-month `Completed` visible, so November's 24 and December's 32
-are always there to compare alongside the balance.
-
-Monthly totals come from month rows where they exist, otherwise from summing day rows
-for that calendar month. Week rows are never used for the ledger, because ALEKS aligns
-weeks to Sunday and they straddle month boundaries.
-
-> A month that was **scraped and showed no activity** counts as a real zero and costs the
-> full quota. A month that was **never scraped** is absent from the ledger entirely and
-> the balance carries across the gap — otherwise the ledger would invent deficits for
-> months you simply have not collected yet.
-
-**Marking periods**, one per line:
+**Short months.** August and June are rarely full months. Put the exceptions in the
+*Short months* field, comma separated:
 
 ```
-MP1, 2026-08-25, 2026-11-07
+Aug=0, Jun=16
+```
+
+Every other month uses the base quota. A month set to `0` requires nothing — but work
+done in it still pays off an earlier deficit, so a short month can be a catch-up month.
+
+Worked example, base 32 with `Aug=0, Jun=16`:
+
+| Month | Did | Required | Makeup | Counted | Short | Balance |
+| --- | --- | --- | --- | --- | --- | --- |
+| Aug | 5 | 0 | 0 | 0 | 0 | 0 |
+| Sep | 34 | 32 | 0 | 32 | 0 | 0 |
+| Oct | 24 | 32 | 0 | 24 | 8 | −8 |
+| Nov | 0 | 32 | 0 | 0 | 32 | −40 |
+| Dec | 40 | 32 | 32 | 8 | 24 | −32 |
+
+December is the point of the whole thing: they did **40**, more than the quota, and are
+still **32 behind**, because 32 of those 40 were paying off November. September's extra
+2 did not bank.
+
+**Marking periods** take one per line, `Name, end date` or `Name, start, end`:
+
+```
+MP1, 2026-09-08, 2026-11-07
 MP2, 2027-01-26
-MP3, 2027-04-02, 40
 ```
 
-- `Name, start, end` gives explicit bounds.
-- `Name, end` starts the day after the previous line's end.
-- A trailing number is a custom target; without one the target is the monthly quota
-  pro-rated by the period's length, and the `Source` column says `target derived`.
-- Dates accept `YYYY-MM-DD` or `M/D/YYYY`. Lines starting with `#` are ignored.
-
-The panel validates as you type and lists each period's resolved dates and target.
-
-Attribution prefers **day** rows, which land exactly. Without them, month or week rows
-are used only when they fall *entirely* inside the period — a week spanning the boundary
-is excluded rather than split. `CoverageDays` / `CoveragePercent` report how much of the
-period the attributed rows actually account for, so partial data is visible rather than
-silently understated. **For marking periods that do not align to month boundaries (like
-one ending Jan 26), scrape at day granularity** — otherwise coverage will be poor.
+A period's requirement is prorated from the quota by its length.
 
 ### 8. Student report
 
@@ -192,8 +174,14 @@ one place:
 - a chart of each month's **true** topic count against the quota line, with the part
   that was makeup shown separately and the carried deficit hanging below zero;
 - the same figures as a table — Did, Makeup, Counted, Short, Over, Balance per month;
-- **Download SVG** (vector, so it stays sharp and editable in Illustrator, Figma, Docs
-  or Slides) and a CSV of just that student.
+- **PDF**, **SVG** (vector, so it stays sharp and editable in Illustrator, Figma, Docs
+  or Slides) and **CSV** for just that student. PDF opens a print window — choose
+  *Save as PDF*. All three are named with the student's **initials**, never their name.
+
+Every month is labelled with its count, **including the zeros** — a blank column and a
+month with no work are different things, and the zeros are usually the ones you're
+looking for. If short months carry their own quota, each month's dashed line sits at its
+own requirement rather than one line across the chart.
 
 Clicking any student's row in the export preview opens the same report.
 
@@ -204,84 +192,74 @@ is what still carries forward.
 
 ### 9. Export
 
-Everything lives under one **Scope** so the files can never disagree with each other:
+Everything sits under one **Scope**, so two files can never disagree:
 
 | Control | Effect |
 | --- | --- |
-| **Scope** | All classes, or this class only. Governs the preview, the CSV and the XLSX alike. |
-| **View** | What Preview and the CSV show: every record, monthly + balance, or a pivot. |
-| **Pivot by / Value** | Only shown for the pivot view. Value can be topics learned, attempted, **learned / attempted** in one cell, or minutes. |
+| **Scope** | All classes, or this class only. Governs preview, CSV and XLSX alike. |
+| **View** | What Preview and the CSV show. |
+| **Pivot by / Value** | Only for the pivot view. Value can be topics learned, attempted, **learned / attempted** in one cell, or minutes. |
 
-**Download XLSX** gives the whole picture for that scope, one tab each:
+**Download XLSX** gives the whole picture for that scope. Tabs, in order:
 
 | Tab | What's on it |
 | --- | --- |
-| **Rows** | One record per line — student × period. The tab to run your own formulas against. |
-| **Monthly** | The true figures *beside* the running balance: Completed, Attempted, Minutes, Opening, Makeup, Applied, Shortfall, Surplus, Closing. |
-| **Pivot day / week / month** | One tab per granularity you actually scraped, so week and month sit in the same file. Students down, periods across, with a row total. |
-| **Marking periods** | Per student per marking period, with how much of the period the scraped rows actually cover. |
-| **Info** | When it was generated, the scrape window, row counts, the quota and carry setting, and the marking-period definitions. |
+| **Info** | First, because it says what the rest of the file is: when it was taken, the scrape window, the quota and any short-month overrides, and the marking periods. |
+| **Summary by student** | **One row per student** — totals, final balance, and a column per month. This is the tab to read. |
+| **Monthly detail** | One row per student per month, with the full working: makeup, counted, short, balance. |
+| **Pivot day / week / month** | One tab per granularity you actually scraped, so week and month sit in the same file. |
+| **Marking periods** | Only if you've defined any. |
+| **Every record** | Last, because it's the raw material: exactly what was read off the table, nothing added. |
 
-**Preview** renders the selected view as a scrollable table inside the panel (first 400
-rows on screen; downloads are never capped). **CSV of this view** writes just that one
-view, for Sheets.
+Files are named `YYYY-MM-DD-{Class}-{Item}`, e.g. `2026-12-27-Period-4-Workbook.xlsx`.
+Student downloads use **initials**, never the name: `2026-12-27-Period-4-Report-ADM.pdf`.
 
-The ledger and marking-period columns **repeat** across every row of the month or period
-they describe, on the Rows tab. That is deliberate denormalisation: filter to
-`Granularity = month` and you have the ledger on its own; filter to one `MarkingPeriod`
-and you have that period's figures.
+### What every column means
 
-The XLSX is written by about 150 lines in the script rather than a library — an `.xlsx`
-is a ZIP of XML, and the entries are stored uncompressed, which Excel, LibreOffice and
-Sheets all accept. No CDN fetch on every ALEKS page load, and it works offline.
+**Summary by student** — one row each:
 
-Downloads also copy to the clipboard and print into a selectable text box, because
-Safari on iOS handles `a[download]` inconsistently.
+| Column | Meaning |
+| --- | --- |
+| `MonthsWithData` | How many months were actually scraped for this student. |
+| `TopicsCompleted` | The true total they did across those months. |
+| `TopicsRequired` | The quotas for those months added up, short months included. |
+| `FinalBalance` | Where they stand after the last month. Negative is behind. |
+| `Standing` | "Behind" or "On track" — `FinalBalance` in words. |
+| `Did <month>` | The true number completed that month. |
+| `Balance <month>` | What they were carrying at the end of that month. |
 
-**Clear data** wipes stored rows. Re-scraping a month you already have *replaces* that
-cell rather than duplicating it, so re-running is safe.
+**Monthly detail** — the working behind each month:
 
-### Long-run CSV columns
+| Column | Meaning |
+| --- | --- |
+| `TopicsCompleted` | The true number done that month. Not capped. |
+| `TopicsRequired` | The quota for *that* month (short-month overrides applied). |
+| `OpeningBalance` | What they carried in. Negative is a deficit. |
+| `CountedAsMakeup` | How much of this month's work went to paying off that deficit. |
+| `CountedTowardThisMonth` | What was left over and counted for the month itself, capped at the requirement. |
+| `StillShortThisMonth` | Requirement minus what counted. |
+| `AboveRequirement` | Work beyond the requirement. Recorded, but it does **not** bank. |
+| `ClosingBalance` | What carries into next month. |
+| `FiguresFrom` | Where the monthly figure came from: `month` if ALEKS gave a month total, or `day (N days)` if it was summed from daily rows. Week rows are never used — ALEKS aligns weeks to Sunday, so they straddle months. |
+| `LastScraped` | When this month's figures were last read. |
 
-43 columns in three groups.
+**Marking periods** — same ledger over a custom date range:
 
-**The scraped cell** (17):
+| Column | Meaning |
+| --- | --- |
+| `TopicsRequired` | The period's requirement, prorated from the quota by its length. (This was called `Target`.) |
+| `DaysCovered` / `PercentCovered` | How much of the period the scraped rows actually span. A low percentage means the figures are partial — scrape the missing months. |
+| `FiguresFrom` | Which rows were used: day rows first, then month rows, then week rows, and only when fully inside the period. |
 
-```
-ClassCode, ClassName, Student, Granularity, PeriodStart, PeriodEnd, PeriodLabel,
-DayOfWeek, Year, Month, MonthName, Time, Minutes, TopicsLearned, TopicsAttempted,
-TotalTimeInALEKS, ScrapedAt
-```
+**Every record** — the scraped cells only: class, student, the period's start/end and
+label, time, minutes, topics learned and attempted, and when it was scraped. The ledger
+used to be repeated onto every one of these rows; it isn't any more, because the same
+monthly figure echoed across thirty daily rows reads like thirty different numbers.
 
-**The monthly ledger** for that row's calendar month (10):
+### Timestamps
 
-```
-Quota, MonthSource, MonthCompleted, MonthOpeningBalance, MonthMakeupApplied,
-MonthAppliedToMonth, MonthShortfall, MonthSurplus, MonthClosingBalance,
-MonthPercentOfQuota
-```
-
-**The marking period** containing that row (15), blank when none contains it:
-
-```
-MarkingPeriod, MPStart, MPEnd, MPSource, MPCoveragePercent, MPTarget, MPCompleted,
-MPAttempted, MPMinutes, MPOpeningBalance, MPMakeupApplied, MPAppliedToPeriod,
-MPShortfall, MPSurplus, MPClosingBalance
-```
-
-Plus `ExportedAt`.
-
-- `Granularity` is `month`, `week` or `day`.
-- `PeriodStart` / `PeriodEnd` are ISO dates bounding that cell's period — the same for
-  both on a day row. Sort or filter on these rather than on `Year`/`Month`, which only
-  describe where the period *starts*.
-- `PeriodLabel` is ALEKS's own header text (`12/01 - 12/31`, `12/13`).
-- `DayOfWeek` is populated in day view.
-- `Time` is as ALEKS prints it (`5h 26m`); `Minutes` is the same value as a number, for
-  charting.
-- Empty `Time`/`TopicsLearned` means ALEKS showed "No data" for that period — which is
-  **different from zero**. The report does show a genuine `(0/0)` with a time against it
-  when a student logged in but learned nothing.
+`ScrapedAt`, `LastScraped` and `ExportedAt` are written as `YYYY-MM-DD HH:MM AM/PM` in
+your own local time. ISO is still what's stored internally, so comparisons stay exact.
 
 ### Data freshness
 
