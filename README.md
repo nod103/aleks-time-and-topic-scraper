@@ -54,11 +54,15 @@ manual.
 
 ### 1. Check the class
 
-The panel shows the detected **class code** (e.g. `XLAXU-VD4FU`) and **class name**.
-The code is the identity used for storage: two sections can share the name
-"Algebra 1B", so rows keyed by name alone would silently merge. If either field is
-blank, type it in — the override is remembered. **Re-detect** clears the overrides and
-reads the page again.
+The panel shows the detected **class code** (e.g. `XLAXU-VD4FU`), which is **read-only**.
+It is the identity used for storage: two sections can share the name "Algebra 1B", so
+rows keyed by name alone would silently merge, and a typo in the code would do the same
+damage in reverse. **Re-detect** re-reads the page.
+
+Below it, set an **alias** — something like `Period 4` that is easier to recognise than
+`XLAXU-VD4FU`. Aliases are stored per class code and resolved **when you export**, so
+renaming a section also relabels rows you scraped earlier. Clear the field to fall back
+to the ALEKS name. The alias is what appears in the `ClassName` column.
 
 ### 2. Choose the breakdown
 
@@ -72,6 +76,15 @@ Weeks are aligned by ALEKS (Sunday-start) rather than by the script, so a week c
 can overlap two months. The row records that week's real start and end dates.
 
 ### 3. Choose months
+
+The range **defaults to the current school year, August through June**, and rolls over
+on 1 August: today that is August 2026 – June 2027; from 1 August 2027 it becomes
+August 2027 – June 2028. January through July still belong to the year that began the
+previous August, so the range does not jump early.
+
+This is computed, not stored, so it cannot go stale. The moment you change any of the
+From/To dropdowns the range is **pinned** and stops rolling over — the note under the
+month grid says which mode you are in. **This school year** puts it back on automatic.
 
 Set a **From** and **To** month, leave **Skip July** ticked, and the grid fills with
 every month in between. Untick any you don't want. The selection does not have to be
@@ -173,13 +186,20 @@ Each dataset has a **Preview** and a **Download** button. Preview renders the ex
 rows the file would contain as a scrollable table inside the panel (first 400 rows on
 screen; downloads are never capped), so you can check the data before writing anything.
 
+There are two exports, and **each one contains everything** — the per-period rows, the
+monthly ledger and the marking-period figures in a single file, so nothing needs
+cross-referencing against a second download.
+
 | Dataset | Output |
 | --- | --- |
 | **All classes** | One row per student per period, every class collected. |
 | **This class** | The same, limited to the current class code. |
-| **Monthly ledger** | One row per student per month: quota, completed, makeup, applied, shortfall, surplus and running balance. |
-| **Marking periods** | One row per student per marking period: target, completed, coverage and running balance. |
-| **Pivot** | Students down, periods across. Choose the granularity (month/week/day) and the value (topics learned, topics attempted, or minutes), with a row total. |
+| **Pivot** | An extra view of the same data: students down, periods across. Choose the granularity (month/week/day) and the value (topics learned, topics attempted, or minutes), with a row total. |
+
+The ledger and marking-period columns **repeat** across every row of the month or period
+they describe. That is deliberate denormalisation: filter the file to
+`Granularity = month` and you have the ledger on its own; filter to one `MarkingPeriod`
+and you have that period's figures.
 
 Downloads also copy to the clipboard and print into a selectable text box, because
 Safari on iOS handles `a[download]` inconsistently.
@@ -189,11 +209,33 @@ cell rather than duplicating it, so re-running is safe.
 
 ### Long-run CSV columns
 
+43 columns in three groups.
+
+**The scraped cell** (17):
+
 ```
 ClassCode, ClassName, Student, Granularity, PeriodStart, PeriodEnd, PeriodLabel,
 DayOfWeek, Year, Month, MonthName, Time, Minutes, TopicsLearned, TopicsAttempted,
 TotalTimeInALEKS, ScrapedAt
 ```
+
+**The monthly ledger** for that row's calendar month (10):
+
+```
+Quota, MonthSource, MonthCompleted, MonthOpeningBalance, MonthMakeupApplied,
+MonthAppliedToMonth, MonthShortfall, MonthSurplus, MonthClosingBalance,
+MonthPercentOfQuota
+```
+
+**The marking period** containing that row (15), blank when none contains it:
+
+```
+MarkingPeriod, MPStart, MPEnd, MPSource, MPCoveragePercent, MPTarget, MPCompleted,
+MPAttempted, MPMinutes, MPOpeningBalance, MPMakeupApplied, MPAppliedToPeriod,
+MPShortfall, MPSurplus, MPClosingBalance
+```
+
+Plus `ExportedAt`.
 
 - `Granularity` is `month`, `week` or `day`.
 - `PeriodStart` / `PeriodEnd` are ISO dates bounding that cell's period — the same for
@@ -225,7 +267,10 @@ re-running them.
 
 - **Drag** the header to move the panel; the position is remembered across reloads.
 - **⤢** resets it to the bottom-right corner.
-- **▾ / ▸** collapses it to a single bar.
+- **▾ / ▸** collapses the whole panel to a single bar.
+- Each **section heading** is a toggle. **Breakdown** and **Months** open by default;
+  **Class**, **Run**, **Gradebook**, **Export**, **Display** and **Log** start closed.
+  Every section remembers its own state.
 - **◐ / ☀ / ☾** cycles the theme: Auto (follows your system), Light, Dark. The same
   choice is in the **Display** section. It is remembered across reloads.
 - Click anywhere on the header to collapse; a genuine drag does not trigger that.
@@ -241,6 +286,7 @@ look.
 | Symptom | Likely cause |
 | --- | --- |
 | *Could not find the ‹period› period button* | `data-testid` for the Day/Week/Month toggle changed. |
+| *Failed to construct 'MouseEvent' … convert value to 'Window'* | Fixed in 2.2.0. The userscript sandbox hands the script a wrapped `window`, which `UIEventInit` rejects; the click options no longer pass `view`. |
 | *The … calendar did not open* | The calendar icon button's `data-testid` changed. |
 | *The … calendar would not reach ‹month›* | The popup header stopped reading as `December 2026`, or the Prev/Next Month buttons changed. |
 | *Day cell … not found* | The day-cell testid no longer matches `Date.toDateString()`. |

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ALEKS Time & Topic Scraper
 // @namespace    https://github.com/nod103/aleks-time-and-topic-scraper
-// @version      2.1.0
+// @version      2.3.0
 // @description  Scrape time and topics learned per student from the ALEKS Class Time & Topic report by month, week or day, then export CSV.
 // @author       CDSD
 // @homepageURL  https://github.com/nod103/aleks-time-and-topic-scraper
@@ -116,15 +116,46 @@
   // ===========================================================================
   // Preferences
   // ===========================================================================
+  /**
+   * The school year that contains `now`: August through June.
+   * From August onward the year starts in the current calendar year; from
+   * January to July we are still inside the year that began last August.
+   */
+  function schoolYearDefaults(now) {
+    const d = now || new Date();
+    const startYear = (d.getMonth() + 1) >= 8 ? d.getFullYear() : d.getFullYear() - 1;
+    return { startMonth: 8, startYear, endMonth: 6, endYear: startYear + 1 };
+  }
+
+  /**
+   * Roll the stored range over when a new school year begins.
+   * Called at startup. Only touches the range while the user has not set one
+   * themselves, and clears the month ticks, whose "YYYY-MM" keys belong to the
+   * old year.
+   */
+  function syncSchoolYear() {
+    const stored = store.get(KEY_PREFS, {});
+    if (stored.rangeSetByUser) return;
+    const sy = schoolYearDefaults();
+    if (stored.autoYearKey === sy.startYear) return;
+    setPrefs(Object.assign({}, sy, { autoYearKey: sy.startYear, selected: null }));
+    log(`Defaulting to the ${sy.startYear}\u2013${sy.endYear} school year ` +
+        `(August ${sy.startYear} \u2013 June ${sy.endYear}).`);
+  }
+
   function prefs() {
-    return Object.assign({
+    const stored = store.get(KEY_PREFS, {});
+    const sy = schoolYearDefaults();
+    const merged = Object.assign({
       speed: 'normal',
       batchMonths: 3,
       skipJuly: true,
-      startMonth: 8,
-      startYear: new Date().getFullYear() - 1,
-      endMonth: 6,
-      endYear: new Date().getFullYear(),
+      startMonth: sy.startMonth,
+      startYear: sy.startYear,
+      endMonth: sy.endMonth,
+      endYear: sy.endYear,
+      rangeSetByUser: false,
+      autoYearKey: null,
       selected: null,           // ["YYYY-MM"], or null meaning "all in range"
       granularities: ['month'], // any of month / week / day
       pivotGran: 'month',
@@ -135,8 +166,14 @@
       applySelector: '',        // manual override for the dialog's confirm button
       theme: 'auto',            // auto / light / dark
       collapsed: false,
+      sections: {},             // key -> true when open; absent means closed
+      aliases: {},              // class code -> friendly label, e.g. "Period 4"
       pos: null,                // {left, top}, persisted across reloads
-    }, store.get(KEY_PREFS, {}));
+    }, stored);
+    // While the user has not pinned a range, the school year is COMPUTED rather
+    // than remembered, so a stored August 2026 cannot outlive its year.
+    if (!merged.rangeSetByUser) Object.assign(merged, sy);
+    return merged;
   }
   function setPrefs(patch) {
     const next = Object.assign(prefs(), patch);
@@ -192,9 +229,9 @@
   // ===========================================================================
   const CODE_RE = /Class\s*Code\s*:?\s*([A-Z0-9]{4,8}-[A-Z0-9]{4,8})/i;
 
+  // The code is the storage key, so it is never editable: a typo would merge two
+  // sections' data under one identity. Only the label is user-settable.
   function detectClassCode() {
-    const over = getState().codeOverride;
-    if (over) return over;
     const nodes = $$('div.aleks-typography, span, p, h1, h2, h3')
       .filter((n) => !n.closest('#aleks-tnt-panel') && !n.closest('table'));
     for (const n of nodes) {
@@ -206,8 +243,6 @@
   }
 
   function detectClassName() {
-    const over = getState().nameOverride;
-    if (over) return over;
     const bc = $(SEL.breadcrumb);
     if (bc && (bc.textContent || '').trim()) return bc.textContent.trim();
     const bt = $('.breadcrumb-button-text');
@@ -222,6 +257,21 @@
 
   const classId = () => detectClassCode() || detectClassName() || '(unknown class)';
 
+  const aliasFor = (code) => (prefs().aliases || {})[code] || '';
+
+  function setAlias(code, label) {
+    if (!code) return;
+    const next = Object.assign({}, prefs().aliases || {});
+    if (label) next[code] = label; else delete next[code];
+    setPrefs({ aliases: next });
+  }
+
+  /**
+   * The human label for a class. Resolved at EXPORT time rather than baked into
+   * each row, so renaming a section updates every past row's ClassName too.
+   */
+  const displayName = (code, fallback) => aliasFor(code) || fallback || '';
+
   // ===========================================================================
   // Interaction helpers
   // ===========================================================================
@@ -235,7 +285,11 @@
     const r = el.getBoundingClientRect();
     const x = r.left + r.width * (0.3 + Math.random() * 0.4);
     const y = r.top + r.height * (0.3 + Math.random() * 0.4);
-    const opts = { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window };
+    // No `view` here on purpose. In a userscript sandbox (Tampermonkey, and the
+    // iOS Userscripts app) `window` is a wrapper, not a real Window, and
+    // UIEventInit rejects it: "Failed to convert value to 'Window'". React does
+    // not read view on these handlers, so omitting it costs nothing.
+    const opts = { bubbles: true, cancelable: true, clientX: x, clientY: y };
     const pOpts = Object.assign({ pointerId: 1, isPrimary: true, pointerType: 'mouse' }, opts);
     try { el.dispatchEvent(new PointerEvent('pointerover', pOpts)); } catch (e) { /* ignore */ }
     el.dispatchEvent(new MouseEvent('mouseover', opts));
@@ -850,14 +904,15 @@
       log('Class code not found — set it in the panel so rows are not merged ' +
           'with another section of the same name.', 'warn');
     }
+    const shown = displayName(code, name);
     setState({
       active: true, done: false, error: null,
       jobs, jobIndex: 0,
       classCode: code || name || '(unknown class)',
       className: name || '',
-      classLabel: [name, code].filter(Boolean).join(' · '),
+      classLabel: [shown, code].filter(Boolean).join(' · '),
     });
-    log(`Starting ${name || '(class)'}${code ? ' (' + code + ')' : ''}: ` +
+    log(`Starting ${shown || '(class)'}${code ? ' (' + code + ')' : ''}: ` +
         `${jobs.length} quer${jobs.length === 1 ? 'y' : 'ies'} across ` +
         `${activeGrans().join(', ')}.`);
     runLoop();
@@ -908,7 +963,8 @@
       'Minutes', 'TopicsLearned', 'TopicsAttempted', 'TotalTimeInALEKS', 'ScrapedAt'];
     const out = [head];
     for (const r of rows.slice().sort(byPeriod)) {
-      out.push([r.classCode, r.className, r.student, r.granularity, r.periodStart,
+      out.push([r.classCode, displayName(r.classCode, r.className), r.student,
+        r.granularity, r.periodStart,
         r.periodEnd, r.periodLabel, r.dayOfWeek, r.year, pad2(r.month), r.monthName,
         r.time, r.minutes, r.learned, r.attempted, r.totalTimeInAleks, r.scrapedAt]);
     }
@@ -946,7 +1002,7 @@
         if (typeof v === 'number') total += v;
         return v == null ? '' : v;
       });
-      out.push([s.code, s.name, s.student].concat(cells)
+      out.push([s.code, displayName(s.code, s.name), s.student].concat(cells)
         .concat([Math.round(total * 100) / 100]));
     }
     return out;
@@ -1009,7 +1065,7 @@
    * across the gap -- a month that WAS scraped and showed no activity counts as
    * a real zero and costs the full quota.
    */
-  function ledgerMatrix(rows, quota, carrySurplus) {
+  function ledgerRecords(rows, quota, carrySurplus) {
     const people = new Map();
     for (const r of rows) {
       if (r.granularity !== 'month' && r.granularity !== 'day') continue;
@@ -1027,12 +1083,7 @@
       }
     }
 
-    const head = ['ClassCode', 'ClassName', 'Student', 'Year', 'Month', 'MonthName',
-      'Source', 'Quota', 'Completed', 'Attempted', 'Minutes', 'OpeningBalance',
-      'MakeupApplied', 'AppliedToMonth', 'ShortfallThisMonth', 'SurplusThisMonth',
-      'ClosingBalance', 'PercentOfQuota', 'OldestScrape', 'NewestScrape'];
-    const out = [head];
-
+    const out = [];
     const sorted = Array.from(people.values()).sort((a, b) =>
       (a.classCode || '').localeCompare(b.classCode || '') ||
       a.student.localeCompare(b.student));
@@ -1042,9 +1093,8 @@
         Array.from(p.months.keys()).concat(Array.from(p.days.keys())))).sort();
       let balance = 0;
       for (const mk of keys) {
-        const [ys, ms] = mk.split('-');
-        const y = Number(ys);
-        const m = Number(ms);
+        const y = Number(mk.slice(0, 4));
+        const m = Number(mk.slice(5, 7));
         let completed; let attempted; let minutes; let source; let src;
         const mr = p.months.get(mk);
         if (mr) {
@@ -1064,14 +1114,19 @@
         const q = applyQuota(balance, completed, quota, carrySurplus);
         balance = q.closing;
         const f = freshness(src);
-        out.push([p.classCode, p.className, p.student, y, pad2(m), MONTH_NAMES[m - 1],
-          source, quota, completed, attempted, round2(minutes), q.opening, q.makeup,
-          q.applied, q.shortfall, q.surplus, q.closing,
-          quota ? Math.round((q.applied / quota) * 100) + '%' : '',
-          shortStamp(f.oldest), shortStamp(f.newest)]);
+        out.push({ classCode: p.classCode, className: p.className, student: p.student,
+          monthKey: mk, y, m, source, quota, completed, attempted,
+          minutes: round2(minutes), q, oldest: f.oldest, newest: f.newest });
       }
     }
     return out;
+  }
+
+  /** `classCode|student|YYYY-MM` -> ledger record, for joining onto period rows. */
+  function ledgerIndex(records) {
+    const idx = new Map();
+    for (const r of records) idx.set(`${r.classCode}|${r.student}|${r.monthKey}`, r);
+    return idx;
   }
 
   // ===========================================================================
@@ -1146,15 +1201,9 @@
    * excluded rather than split, and Coverage reports how much of the period the
    * attributed rows actually account for, so partial data is visible.
    */
-  function markingPeriodMatrix(rows, periods, quota, carrySurplus) {
-    const head = ['ClassCode', 'ClassName', 'Student', 'MarkingPeriod', 'StartDate',
-      'EndDate', 'Days', 'Source', 'CoverageDays', 'CoveragePercent', 'Target',
-      'Completed', 'Attempted', 'Minutes', 'OpeningBalance', 'MakeupApplied',
-      'AppliedToPeriod', 'ShortfallThisPeriod', 'SurplusThisPeriod', 'ClosingBalance',
-      'OldestScrape', 'NewestScrape'];
-    const out = [head];
+  function markingPeriodRecords(rows, periods, quota, carrySurplus) {
+    const out = [];
     if (!periods.length) return out;
-
     const ordered = periods.slice().sort((a, b) => a.start.localeCompare(b.start));
     const people = new Map();
     for (const r of rows) {
@@ -1187,21 +1236,91 @@
         if (!picked.length) continue;
 
         const days = spanDays(mp.start, mp.end);
-        const covered = picked.reduce((a, r) =>
-          a + spanDays(r.periodStart, r.periodEnd), 0);
+        const covered = picked.reduce((a, r) => a + spanDays(r.periodStart, r.periodEnd), 0);
         const completed = picked.reduce((a, r) => a + num(r.learned), 0);
         const attempted = picked.reduce((a, r) => a + num(r.attempted), 0);
         const minutes = picked.reduce((a, r) => a + num(r.minutes), 0);
         const target = mp.target == null ? defaultTarget(mp, quota) : mp.target;
         const q = applyQuota(balance, completed, target, carrySurplus);
         balance = q.closing;
-        const f = freshness(picked);
-        out.push([p.classCode, p.className, p.student, mp.name, mp.start, mp.end, days,
-          source + (mp.target == null ? ' · target derived' : ''), covered,
-          Math.round((covered / days) * 100) + '%', target, completed, attempted,
-          round2(minutes), q.opening, q.makeup, q.applied, q.shortfall, q.surplus,
-          q.closing, shortStamp(f.oldest), shortStamp(f.newest)]);
+        out.push({ classCode: p.classCode, className: p.className, student: p.student,
+          mp, source: source + (mp.target == null ? ' \u00b7 target derived' : ''),
+          days, covered, coverage: Math.round((covered / days) * 100) + '%',
+          target, completed, attempted, minutes: round2(minutes), q });
       }
+    }
+    return out;
+  }
+
+  /** `classCode|student|MarkingPeriod` -> record, for joining onto period rows. */
+  function markingPeriodIndex(records) {
+    const idx = new Map();
+    for (const r of records) idx.set(`${r.classCode}|${r.student}|${r.mp.name}`, r);
+    return idx;
+  }
+
+  // ===========================================================================
+  // The single combined export
+  // ---------------------------------------------------------------------------
+  // One row per student per period, with the monthly ledger and marking-period
+  // figures joined on. The ledger and MP values repeat across every row of the
+  // month or period they describe -- that is deliberate denormalisation, so one
+  // file answers every question without cross-referencing a second.
+  // ===========================================================================
+  const BLANK_LEDGER = new Array(10).fill('');
+  const BLANK_MP = new Array(15).fill('');
+
+  function combinedMatrix(rows) {
+    const p = prefs();
+    const quota = Number(p.monthlyQuota) || 0;
+    const carry = p.carrySurplus;
+    const { periods, errors } = parseMarkingPeriods(p.markingPeriods);
+    errors.forEach((e) => log(e, 'warn'));
+
+    const ledIdx = ledgerIndex(ledgerRecords(rows, quota, carry));
+    const mpRecs = markingPeriodRecords(rows, periods, quota, carry);
+    const mpIdx = markingPeriodIndex(mpRecs);
+    const ordered = periods.slice().sort((a, b) => a.start.localeCompare(b.start));
+    const exportedAt = new Date().toISOString();
+
+    const head = [
+      // the scraped cell
+      'ClassCode', 'ClassName', 'Student', 'Granularity', 'PeriodStart', 'PeriodEnd',
+      'PeriodLabel', 'DayOfWeek', 'Year', 'Month', 'MonthName', 'Time', 'Minutes',
+      'TopicsLearned', 'TopicsAttempted', 'TotalTimeInALEKS', 'ScrapedAt',
+      // the monthly ledger for that calendar month
+      'Quota', 'MonthSource', 'MonthCompleted', 'MonthOpeningBalance',
+      'MonthMakeupApplied', 'MonthAppliedToMonth', 'MonthShortfall', 'MonthSurplus',
+      'MonthClosingBalance', 'MonthPercentOfQuota',
+      // the marking period containing that cell
+      'MarkingPeriod', 'MPStart', 'MPEnd', 'MPSource', 'MPCoveragePercent', 'MPTarget',
+      'MPCompleted', 'MPAttempted', 'MPMinutes', 'MPOpeningBalance', 'MPMakeupApplied',
+      'MPAppliedToPeriod', 'MPShortfall', 'MPSurplus', 'MPClosingBalance',
+      'ExportedAt',
+    ];
+    const out = [head];
+
+    for (const r of rows.slice().sort(byPeriod)) {
+      const led = ledIdx.get(`${r.classCode}|${r.student}|${monthKey(r.year, r.month)}`);
+      const ledCols = led ? [led.quota, led.source, led.completed, led.q.opening,
+        led.q.makeup, led.q.applied, led.q.shortfall, led.q.surplus, led.q.closing,
+        led.quota ? Math.round((led.q.applied / led.quota) * 100) + '%' : '']
+        : BLANK_LEDGER;
+
+      // Containment, the same rule the MP totals use: a period straddling a
+      // boundary belongs to neither, rather than being split between them.
+      const mp = ordered.find((x) => r.periodStart >= x.start && r.periodEnd <= x.end);
+      const rec = mp ? mpIdx.get(`${r.classCode}|${r.student}|${mp.name}`) : null;
+      const mpCols = rec ? [rec.mp.name, rec.mp.start, rec.mp.end, rec.source,
+        rec.coverage, rec.target, rec.completed, rec.attempted, rec.minutes,
+        rec.q.opening, rec.q.makeup, rec.q.applied, rec.q.shortfall, rec.q.surplus,
+        rec.q.closing] : BLANK_MP;
+
+      out.push([r.classCode, displayName(r.classCode, r.className), r.student,
+        r.granularity, r.periodStart,
+        r.periodEnd, r.periodLabel, r.dayOfWeek, r.year, pad2(r.month), r.monthName,
+        r.time, r.minutes, r.learned, r.attempted, r.totalTimeInAleks, r.scrapedAt]
+        .concat(ledCols).concat(mpCols).concat([exportedAt]));
     }
     return out;
   }
@@ -1344,6 +1463,14 @@
 #aleks-tnt-panel fieldset{border:1px solid var(--line-soft);border-radius:8px;
  margin:0 0 10px;padding:8px}
 #aleks-tnt-panel legend{font-weight:600;font-size:12px;padding:0 4px;color:var(--muted)}
+#aleks-tnt-panel legend.tnt-legend-toggle{cursor:pointer;user-select:none;
+ display:flex;align-items:center;gap:5px;border-radius:4px}
+#aleks-tnt-panel legend.tnt-legend-toggle:hover{color:var(--accent)}
+#aleks-tnt-panel legend.tnt-legend-toggle:focus-visible{outline:2px solid var(--accent);
+ outline-offset:1px}
+#aleks-tnt-panel .tnt-sec-caret{font-size:10px;line-height:1}
+#aleks-tnt-panel fieldset.tnt-closed{padding-top:2px;padding-bottom:2px}
+#aleks-tnt-panel fieldset.tnt-closed>*:not(legend){display:none}
 #aleks-tnt-panel label{display:block;margin:4px 0;font-size:12px}
 #aleks-tnt-panel select,#aleks-tnt-panel input[type=text],#aleks-tnt-panel textarea{
  width:100%;padding:4px 6px;border:1px solid var(--line);border-radius:6px;font-size:12px;
@@ -1409,6 +1536,36 @@
     s.value = String(value);
     s.onchange = onchange;
     return s;
+  }
+
+  /**
+   * A collapsible fieldset. The legend is the toggle, and the open/closed state
+   * is remembered per section. `defaultOpen` applies only until the user has
+   * touched that section, so the stored value always wins afterwards.
+   */
+  function section(key, title, defaultOpen, attrs) {
+    const stored = (prefs().sections || {})[key];
+    const open = stored === undefined ? !!defaultOpen : stored === true;
+    const fs = el('fieldset', Object.assign({ class: open ? '' : 'tnt-closed' }, attrs || {}));
+    const caret = el('span', { class: 'tnt-sec-caret', text: open ? '\u25be' : '\u25b8' });
+    const lg = el('legend', { class: 'tnt-legend-toggle', role: 'button',
+      tabindex: '0', 'aria-expanded': String(open) }, [
+      caret, el('span', { text: title }),
+    ]);
+    const toggle = () => {
+      const closed = fs.classList.toggle('tnt-closed');
+      caret.textContent = closed ? '\u25b8' : '\u25be';
+      lg.setAttribute('aria-expanded', String(!closed));
+      const secs = Object.assign({}, prefs().sections || {});
+      secs[key] = !closed;
+      setPrefs({ sections: secs });
+    };
+    lg.onclick = toggle;
+    lg.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+    };
+    fs.appendChild(lg);
+    return fs;
   }
 
   const monthOpts = () => MONTH_NAMES.map((n, i) => [i + 1, n]);
@@ -1533,33 +1690,56 @@
     body.appendChild(el('div', { class: 'tnt-status', id: 'aleks-tnt-status' }));
 
     // --- class ----------------------------------------------------------------
-    const fsC = el('fieldset', {}, [el('legend', { text: 'Class' })]);
-    const codeIn = el('input', { type: 'text', id: 'aleks-tnt-code', placeholder: 'Class code' });
-    const nameIn = el('input', { type: 'text', id: 'aleks-tnt-name', placeholder: 'Class name' });
-    codeIn.value = detectClassCode();
-    nameIn.value = detectClassName();
-    codeIn.onchange = () => {
-      setState({ codeOverride: codeIn.value.trim().toUpperCase() || null }); renderStatus();
+    const fsC = section('class', 'Class', false);
+    const codeIn = el('input', { type: 'text', id: 'aleks-tnt-code', readonly: 'readonly',
+      tabindex: '-1', placeholder: 'not detected' });
+    const aliasIn = el('input', { type: 'text', id: 'aleks-tnt-alias' });
+
+    const refreshClassFields = () => {
+      const code = detectClassCode();
+      const real = detectClassName();
+      codeIn.value = code || '';
+      aliasIn.value = aliasFor(code);
+      aliasIn.placeholder = real || 'e.g. Period 4';
+      aliasIn.disabled = !code;
+      const note = document.getElementById('tnt-alias-note');
+      if (note) {
+        note.textContent = code
+          ? (aliasFor(code)
+            ? `Exports will show \u201c${aliasFor(code)}\u201d for ${code}` +
+              (real ? ` (ALEKS calls it \u201c${real}\u201d).` : '.')
+            : `No alias set \u2014 exports will show \u201c${real || code}\u201d.`)
+          : 'No class code found on this page, so an alias cannot be stored.';
+      }
     };
-    nameIn.onchange = () => {
-      setState({ nameOverride: nameIn.value.trim() || null }); renderStatus();
+
+    aliasIn.onchange = () => {
+      const code = detectClassCode();
+      if (!code) return;
+      setAlias(code, aliasIn.value.trim());
+      refreshClassFields();
+      renderStatus();
+      log(aliasIn.value.trim()
+        ? `${code} labelled \u201c${aliasIn.value.trim()}\u201d.`
+        : `Alias cleared for ${code}.`);
     };
-    fsC.appendChild(el('label', { text: 'Code (identity)' }, [codeIn]));
-    fsC.appendChild(el('label', { text: 'Name (label)' }, [nameIn]));
+
+    fsC.appendChild(el('label', { text: 'Class code (detected)' }, [codeIn]));
     fsC.appendChild(el('div', { class: 'tnt-note',
-      text: 'The code is what distinguishes two sections sharing a name — rows ' +
-            'are stored under it.' }));
+      text: 'Read-only. This is the storage key \u2014 two sections can share a name, ' +
+            'so a typo here would merge their data.' }));
+    fsC.appendChild(el('label', { text: 'Alias' }, [aliasIn]));
+    fsC.appendChild(el('div', { class: 'tnt-note', id: 'tnt-alias-note' }));
+    fsC.appendChild(el('div', { class: 'tnt-note',
+      text: 'Stored per class code and applied when you export, so renaming also ' +
+            'relabels rows you scraped earlier. Clear it to fall back to the ' +
+            'ALEKS name.' }));
     fsC.appendChild(el('button', { class: 'tnt-btn sec', text: 'Re-detect',
-      onclick: () => {
-        setState({ codeOverride: null, nameOverride: null });
-        codeIn.value = detectClassCode();
-        nameIn.value = detectClassName();
-        renderStatus();
-      } }));
+      onclick: () => { refreshClassFields(); renderStatus(); } }));
     body.appendChild(fsC);
 
     // --- breakdown ------------------------------------------------------------
-    const fsG = el('fieldset', {}, [el('legend', { text: 'Breakdown' })]);
+    const fsG = section('breakdown', 'Breakdown', true);
     for (const g of GRANS) {
       const box = el('input', { type: 'checkbox' });
       box.checked = (p.granularities || []).indexOf(g) >= 0;
@@ -1580,7 +1760,7 @@
     body.appendChild(fsG);
 
     // --- months ---------------------------------------------------------------
-    const fsM = el('fieldset', {}, [el('legend', { text: 'Months' })]);
+    const fsM = section('months', 'Months', true);
     const sm = select(monthOpts(), p.startMonth, onRangeChange);
     const sy = select(yearOpts(), p.startYear, onRangeChange);
     const em = select(monthOpts(), p.endMonth, onRangeChange);
@@ -1596,26 +1776,55 @@
     fsM.appendChild(el('label', { class: 'tnt-chk' }, [skipBox, el('span', { text: 'Skip July' })]));
 
     function onRangeChange() {
+      // Touching the range pins it: the automatic school year stops overriding.
       setPrefs({
         startMonth: Number(sm.value), startYear: Number(sy.value),
         endMonth: Number(em.value), endYear: Number(ey.value),
-        skipJuly: skipBox.checked, selected: null,
+        skipJuly: skipBox.checked, selected: null, rangeSetByUser: true,
       });
       renderMonthGrid();
       renderStatus();
+      renderRangeNote();
+    }
+
+    function renderRangeNote() {
+      const note = document.getElementById('tnt-range-note');
+      if (!note) return;
+      const q = prefs();
+      const auto = schoolYearDefaults();
+      note.textContent = q.rangeSetByUser
+        ? 'Range pinned manually \u2014 it will not roll over in August.'
+        : `Following the ${auto.startYear}\u2013${auto.endYear} school year ` +
+          'automatically; it rolls over each August.';
+    }
+
+    function resetToSchoolYear() {
+      const auto = schoolYearDefaults();
+      setPrefs(Object.assign({}, auto,
+        { rangeSetByUser: false, autoYearKey: auto.startYear, selected: null }));
+      sm.value = String(auto.startMonth); sy.value = String(auto.startYear);
+      em.value = String(auto.endMonth); ey.value = String(auto.endYear);
+      renderMonthGrid();
+      renderStatus();
+      renderRangeNote();
+      log(`Range reset to the ${auto.startYear}\u2013${auto.endYear} school year.`);
     }
 
     fsM.appendChild(el('div', { class: 'tnt-months', id: 'tnt-month-grid' }));
     fsM.appendChild(el('div', {}, [
       el('button', { class: 'tnt-btn sec', text: 'All', onclick: () => toggleAllMonths(true) }),
       el('button', { class: 'tnt-btn sec', text: 'None', onclick: () => toggleAllMonths(false) }),
+      el('button', { class: 'tnt-btn sec', text: 'This school year',
+        onclick: resetToSchoolYear }),
     ]));
     fsM.appendChild(el('div', { class: 'tnt-note',
       text: 'Untick any month to skip it — the selection need not be contiguous.' }));
+    fsM.appendChild(el('div', { class: 'tnt-note', id: 'tnt-range-note' }));
+    renderRangeNote();
     body.appendChild(fsM);
 
     // --- run ------------------------------------------------------------------
-    const fsR = el('fieldset', {}, [el('legend', { text: 'Run' })]);
+    const fsR = section('run', 'Run', false);
     fsR.appendChild(el('label', { text: 'Pace' }, [
       select([['slow', 'Slow (gentlest)'], ['normal', 'Normal'], ['fast', 'Fast']], p.speed,
         (e) => setPrefs({ speed: e.target.value })),
@@ -1637,7 +1846,7 @@
     body.appendChild(fsR);
 
     // --- gradebook ------------------------------------------------------------
-    const fsQ = el('fieldset', {}, [el('legend', { text: 'Gradebook' })]);
+    const fsQ = section('gradebook', 'Gradebook', false);
     const quotaIn = el('input', { type: 'text', inputmode: 'numeric' });
     quotaIn.value = String(p.monthlyQuota);
     quotaIn.onchange = () => {
@@ -1691,7 +1900,7 @@
     body.appendChild(fsQ);
 
     // --- export ---------------------------------------------------------------
-    const fsE = el('fieldset', { id: 'aleks-tnt-export' }, [el('legend', { text: 'Export' })]);
+    const fsE = section('export', 'Export', false, { id: 'aleks-tnt-export' });
     fsE.appendChild(el('div', { id: 'tnt-data-note', class: 'tnt-note' }));
 
     // Each dataset gets a Preview and a Download, sharing one matrix builder so
@@ -1700,27 +1909,10 @@
     const datasets = [
       { label: 'All classes',
         rows: () => rowsForScope(false),
-        matrix: (r) => longMatrix(r),
         file: () => `aleks-time-topics-all-${stamp()}.csv` },
       { label: 'This class',
         rows: () => rowsForScope(true),
-        matrix: (r) => longMatrix(r),
         file: () => `aleks-time-topics-${String(classId()).replace(/\W+/g, '-')}-${stamp()}.csv` },
-      { label: 'Monthly ledger',
-        rows: () => rowsForScope(false),
-        matrix: (r) => ledgerMatrix(r, Number(prefs().monthlyQuota) || 0,
-          prefs().carrySurplus),
-        file: () => `aleks-monthly-ledger-${stamp()}.csv` },
-      { label: 'Marking periods',
-        rows: () => rowsForScope(false),
-        matrix: (r) => {
-          const { periods, errors } = parseMarkingPeriods(prefs().markingPeriods);
-          errors.forEach((e) => log(e, 'warn'));
-          if (!periods.length) { log('No marking periods defined.', 'warn'); return [[]]; }
-          return markingPeriodMatrix(r, periods, Number(prefs().monthlyQuota) || 0,
-            prefs().carrySurplus);
-        },
-        file: () => `aleks-marking-periods-${stamp()}.csv` },
     ];
     for (const ds of datasets) {
       fsE.appendChild(el('div', { class: 'tnt-export-row' }, [
@@ -1728,16 +1920,21 @@
         el('button', { class: 'tnt-btn sec', text: 'Preview',
           onclick: () => {
             const r = ds.rows();
-            showPreview(ds.matrix(r), ds.label, r);
+            showPreview(combinedMatrix(r), ds.label, r);
           } }),
         el('button', { class: 'tnt-btn', text: 'Download',
           onclick: () => {
-            const m = ds.matrix(ds.rows());
+            const r = ds.rows();
+            const m = combinedMatrix(r);
             if (!m || m.length < 2) { log('Nothing to export yet.', 'warn'); return; }
             deliverCsv(matrixToCsv(m), ds.file());
           } }),
       ]));
     }
+    fsE.appendChild(el('div', { class: 'tnt-note',
+      text: 'Each export carries everything: the per-period rows plus the monthly ' +
+            'ledger and marking-period figures for the month and period each row ' +
+            'falls in. The pivot below is an extra view of the same data.' }));
 
     fsE.appendChild(el('div', { class: 'tnt-row' }, [
       el('label', { text: 'Pivot by' }, [
@@ -1783,7 +1980,7 @@
     body.appendChild(fsE);
 
     // --- display --------------------------------------------------------------
-    const fsD = el('fieldset', {}, [el('legend', { text: 'Display' })]);
+    const fsD = section('display', 'Display', false);
     const themeSel = select([['auto', 'Auto (follow system)'], ['light', 'Light'],
       ['dark', 'Dark']], p.theme, (e) => {
       setPrefs({ theme: e.target.value });
@@ -1796,9 +1993,9 @@
     body.appendChild(fsD);
 
     // --- log ------------------------------------------------------------------
-    body.appendChild(el('fieldset', {}, [
-      el('legend', { text: 'Log' }), el('div', { id: 'aleks-tnt-log' }),
-    ]));
+    const fsL = section('log', 'Log', false);
+    fsL.appendChild(el('div', { id: 'aleks-tnt-log' }));
+    body.appendChild(fsL);
 
     document.body.appendChild(panel);
     const pos = prefs().pos;
@@ -1811,6 +2008,7 @@
       const r = panel.getBoundingClientRect();
       applyPos(panel, r.left, r.top); // re-clamp into the new viewport
     });
+    refreshClassFields();
     renderMonthGrid();
     renderStatus();
   }
@@ -1866,7 +2064,8 @@
     const code = detectClassCode();
     s.textContent = `${head} ${selectedMonths().length} month(s) × ` +
       `${activeGrans().join('/')} → ${jobs} quer${jobs === 1 ? 'y' : 'ies'}. ` +
-      `Class: ${detectClassName() || '?'}${code ? ' · ' + code : ' · no code found'}.`;
+      `Class: ${displayName(code, detectClassName()) || '?'}` +
+      `${code ? ' · ' + code : ' · no code found'}.`;
 
     const note = document.getElementById('tnt-data-note');
     if (note) {
@@ -1892,8 +2091,12 @@
   async function init() {
     if (!onReportRoute()) return;
     if (!await waitFor(() => $(SEL.table) || $(SEL.periodGroup), 60000, 500)) return;
+    syncSchoolYear();
+    const fresh = !document.getElementById('aleks-tnt-panel');
     buildPanel();
-    log('Panel ready — Time & Topic report detected.');
+    // init() runs on load and again from the history hooks; only announce the
+    // panel the once it is actually built.
+    if (fresh) log('Panel ready — Time & Topic report detected.');
     bootstrap();
   }
 
@@ -1906,10 +2109,11 @@
       }
       if (!panel) { init(); return; }
       panel.style.display = '';
+      const code = detectClassCode();
       const c = document.getElementById('aleks-tnt-code');
-      const n = document.getElementById('aleks-tnt-name');
-      if (c) c.value = detectClassCode();
-      if (n) n.value = detectClassName();
+      const a = document.getElementById('aleks-tnt-alias');
+      if (c) c.value = code || '';
+      if (a) { a.value = aliasFor(code); a.placeholder = detectClassName() || 'e.g. Period 4'; }
       renderStatus();
     }, 800);
   }
